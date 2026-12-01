@@ -1,4 +1,3 @@
-// components/fusion-pass-promo-popup.tsx
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
@@ -27,6 +26,7 @@ import {
   Clock,
   Building2,
   FileText,
+  RefreshCw,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -96,7 +96,6 @@ export function FusionPassPromoPopup({
   const [showRulesDetails, setShowRulesDetails] = useState(false);
   const [isCampaignRulesOpen, setIsCampaignRulesOpen] = useState(false);
 
-  // Estado da campanha de horários (Black Friday)
   const [activeCampaign, setActiveCampaign] = useState<{
     id: string;
     name: string;
@@ -117,6 +116,7 @@ export function FusionPassPromoPopup({
 
   const [billingType, setBillingType] = useState<"PIX" | "CREDIT_CARD">("PIX");
   const [processingPayment, setProcessingPayment] = useState(false);
+  const [checkingPix, setCheckingPix] = useState(false);
   const [paymentId, setPaymentId] = useState<string | null>(null);
   const [pixQrCode, setPixQrCode] = useState<string | null>(null);
   const [pixCopyPaste, setPixCopyPaste] = useState<string | null>(null);
@@ -132,6 +132,7 @@ export function FusionPassPromoPopup({
 
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const suspendRef = useRef<boolean>(suspendAutoOpen);
+  const pixConfirmedRef = useRef<boolean>(false);
 
   useEffect(() => {
     suspendRef.current = suspendAutoOpen;
@@ -167,6 +168,7 @@ export function FusionPassPromoPopup({
       setPaymentId(null);
       setPixQrCode(null);
       setPixCopyPaste(null);
+      pixConfirmedRef.current = false;
       setShowRulesDetails(false);
       setIsClosing(false);
       setIsOpen(true);
@@ -470,37 +472,75 @@ export function FusionPassPromoPopup({
     openModal,
   ]);
 
-  useEffect(() => {
-    if (!isOpen || step !== "checkout" || !paymentId || !selectedPkg) return;
+  const checkPixPaymentStatus = useCallback(
+    async (manual = false) => {
+      if (!paymentId || !selectedPkg || pixConfirmedRef.current) return;
 
-    const hours = Math.max(1, Number(selectedPkg.hours) || 8);
-    const rawPrice = Number(selectedPkg.price) || 0;
-    const totalPrice =
-      hours > 1 && rawPrice <= 120 ? rawPrice * hours : rawPrice;
-    const tier = normalizeTier(selectedPkg.tier);
+      const hours = Math.max(1, Number(selectedPkg.hours) || 8);
+      const rawPrice = Number(selectedPkg.price) || 0;
+      const totalPrice =
+        hours > 1 && rawPrice <= 120 ? rawPrice * hours : rawPrice;
+      const tier = normalizeTier(selectedPkg.tier);
+      const pkgName = encodeURIComponent(
+        `Fusion Pass+ ${formatTierName(tier)}`,
+      );
 
-    const timer = setInterval(async () => {
+      if (manual) setCheckingPix(true);
       try {
         const res = await fetch(
-          `/api/checkout?checkoutType=package&paymentId=${paymentId}&tier=${tier}&hours=${hours}&price=${totalPrice}`,
+          `/api/checkout?checkoutType=package&paymentId=${paymentId}&tier=${tier}&hours=${hours}&price=${totalPrice}&packageName=${pkgName}`,
+          { cache: "no-store" },
         );
         if (res.ok) {
           const data = await res.json();
           if (data.confirmed) {
-            clearInterval(timer);
+            pixConfirmedRef.current = true;
             toast({
               title: "Fusion Pass+ ativado com sucesso!",
               description: `+${hours}h (${formatTierName(tier)}) já estão disponíveis na sua carteira.`,
             });
             handleClose();
             window.location.reload();
+            return;
+          }
+          if (manual) {
+            toast({
+              title: "Pagamento ainda em processamento",
+              description:
+                "Assim que o banco confirmar o PIX, seus créditos serão liberados automaticamente.",
+            });
           }
         }
-      } catch {}
+      } catch {
+      } finally {
+        if (manual) setCheckingPix(false);
+      }
+    },
+    [paymentId, selectedPkg, toast, handleClose],
+  );
+
+  useEffect(() => {
+    if (!isOpen || step !== "checkout" || !paymentId || !selectedPkg) return;
+
+    const timer = setInterval(() => {
+      checkPixPaymentStatus(false);
     }, 4000);
 
-    return () => clearInterval(timer);
-  }, [isOpen, step, paymentId, selectedPkg, toast, handleClose]);
+    const handleResume = () => {
+      if (document.visibilityState === "visible") {
+        checkPixPaymentStatus(false);
+      }
+    };
+
+    window.addEventListener("focus", handleResume);
+    document.addEventListener("visibilitychange", handleResume);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", handleResume);
+      document.removeEventListener("visibilitychange", handleResume);
+    };
+  }, [isOpen, step, paymentId, selectedPkg, checkPixPaymentStatus]);
 
   const handleSelectPackageToBuy = (pkg: any) => {
     if (onSelectPlan) {
@@ -525,6 +565,7 @@ export function FusionPassPromoPopup({
     setPaymentId(null);
     setPixQrCode(null);
     setPixCopyPaste(null);
+    pixConfirmedRef.current = false;
     setStep("checkout");
   };
 
@@ -598,6 +639,7 @@ export function FusionPassPromoPopup({
       }
 
       if (billingType === "PIX") {
+        pixConfirmedRef.current = false;
         setPaymentId(data.paymentId);
         setPixQrCode(data.pixQrCode);
         setPixCopyPaste(data.pixCopyPaste);
@@ -696,7 +738,6 @@ export function FusionPassPromoPopup({
             isClosing ? "scale-95 opacity-0" : "scale-100 opacity-100"
           }`}
         >
-          {/* BOTÃO DE FECHAR COM ALTO CONTRASTE E ISOLAMENTO DE TOQUE NO MOBILE */}
           <button
             type="button"
             onClick={(e) => {
@@ -1279,6 +1320,19 @@ export function FusionPassPromoPopup({
                     >
                       <Copy className="w-3.5 h-3.5 text-[#BF4B24]" />
                       Copiar PIX Copia e Cola
+                    </button>
+                    <button
+                      type="button"
+                      disabled={checkingPix}
+                      onClick={() => checkPixPaymentStatus(true)}
+                      className="w-full h-9 rounded-lg bg-[#BF4B24] hover:bg-[#a63f1d] disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {checkingPix ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      Já paguei, verificar agora
                     </button>
                     <p className="text-[11px] text-[#BF4B24] font-semibold flex items-center gap-1.5">
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />

@@ -186,6 +186,7 @@ async function activateSubscriptionAndCreditWallet(params: {
     hours,
     priceBrl,
     paymentId,
+    subscriptionId,
     paymentMethod,
     packageName,
   } = params;
@@ -217,12 +218,25 @@ async function activateSubscriptionAndCreditWallet(params: {
     .eq("user_id", userId)
     .eq("status", "ACTIVE");
 
-  await supabaseAdmin.from("subscriptions").insert({
-    user_id: userId,
-    tier: normalizedTier,
-    hours: numHours,
-    status: "ACTIVE",
-  });
+  const { data: insertedSub } = await supabaseAdmin
+    .from("subscriptions")
+    .insert({
+      user_id: userId,
+      tier: normalizedTier,
+      hours: numHours,
+      status: "ACTIVE",
+    })
+    .select("id")
+    .maybeSingle();
+
+  if (insertedSub?.id && subscriptionId) {
+    try {
+      await supabaseAdmin
+        .from("subscriptions")
+        .update({ asaas_subscription_id: subscriptionId })
+        .eq("id", insertedSub.id);
+    } catch {}
+  }
 
   const expiresAt = new Date(
     Date.now() + 30 * 24 * 60 * 60 * 1000,
@@ -254,7 +268,7 @@ async function activateSubscriptionAndCreditWallet(params: {
     });
   } catch {}
 
-  sendPaymentNotificationEmails({
+  await sendPaymentNotificationEmails({
     userId,
     amountBrl: numPrice,
     creditsAdded: numHours,
@@ -306,6 +320,7 @@ export async function GET(request: Request) {
             hours,
             priceBrl: price || Number(paymentData.value || 0),
             paymentId,
+            subscriptionId: paymentData.subscription || undefined,
             paymentMethod: "PIX",
             packageName,
           });
@@ -641,6 +656,22 @@ export async function POST(request: Request) {
       );
       const subPaymentsData = await subPaymentsRes.json();
       const firstPayment = subPaymentsData?.data?.[0];
+
+      if (firstPayment?.id && !firstPayment.externalReference) {
+        try {
+          await fetch(`${apiUrl}/payments/${firstPayment.id}`, {
+            method: "PUT",
+            headers: {
+              access_token: apiKey,
+              "Content-Type": "application/json",
+              "User-Agent": "FusionClinic/1.0",
+            },
+            body: JSON.stringify({
+              externalReference: externalRef,
+            }),
+          });
+        } catch {}
+      }
 
       if (method === "PIX") {
         if (!firstPayment?.id) {

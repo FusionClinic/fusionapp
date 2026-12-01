@@ -1,4 +1,3 @@
-// app/api/webhook/asaas/route.ts
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -11,6 +10,96 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
   auth: { persistSession: false },
 });
+
+function getAsaasConfig() {
+  const rawKey =
+    process.env.ASAAS_API_KEY ||
+    process.env.ASAAS_ACCESS_TOKEN ||
+    process.env.ASAAS_TOKEN ||
+    "";
+  let apiKey = rawKey.trim().replace(/^["']|["']$/g, "");
+  if (apiKey.startsWith("\\$")) {
+    apiKey = apiKey.slice(1);
+  }
+  const isSandboxKey = apiKey.toLowerCase().includes("hmlg");
+  const envUrl = (process.env.ASAAS_API_URL || "").trim().replace(/\/+$/, "");
+  let apiUrl = envUrl;
+  if (!apiUrl) {
+    apiUrl = isSandboxKey
+      ? "https://sandbox.asaas.com/api/v3"
+      : "https://api.asaas.com/v3";
+  } else if (isSandboxKey && !apiUrl.includes("sandbox")) {
+    apiUrl = "https://sandbox.asaas.com/api/v3";
+  } else if (
+    !isSandboxKey &&
+    apiUrl.includes("sandbox") &&
+    apiKey.includes("prod")
+  ) {
+    apiUrl = "https://api.asaas.com/v3";
+  }
+  return { apiKey, apiUrl };
+}
+
+function normalizeTier(raw?: string | null): string {
+  const t = String(raw || "start")
+    .toLowerCase()
+    .trim();
+  if (t.includes("master") || t.includes("premium")) return "master";
+  if (t.includes("vip")) return "vip";
+  return "start";
+}
+
+function parseSubExternalReference(ref?: string | null): {
+  userId: string;
+  tier: string;
+  hours: number;
+} {
+  const cleanRef = String(ref || "").trim();
+  if (!cleanRef.startsWith("sub_")) {
+    return { userId: "", tier: "start", hours: 0 };
+  }
+  const parts = cleanRef.split("_");
+  if (parts.length < 4) {
+    return { userId: "", tier: "start", hours: 0 };
+  }
+  return {
+    userId: parts[1] || "",
+    tier: normalizeTier(parts[2]),
+    hours: Number(parts[3].replace(/\D/g, "")) || 0,
+  };
+}
+
+function parseTierAndHoursFromDescription(desc?: string | null): {
+  tier: string;
+  hours: number;
+} {
+  const text = String(desc || "");
+  const hoursMatch = text.match(/(\d+)\s*h/i);
+  const hours = hoursMatch ? Number(hoursMatch[1]) : 0;
+  let tier = "start";
+  if (/premium|master/i.test(text)) tier = "master";
+  else if (/vip/i.test(text)) tier = "vip";
+  return { tier, hours };
+}
+
+async function fetchAsaasJson(path: string) {
+  const { apiKey, apiUrl } = getAsaasConfig();
+  if (!apiKey) return null;
+  try {
+    const res = await fetch(`${apiUrl}${path}`, {
+      headers: {
+        access_token: apiKey,
+        "User-Agent": "FusionClinic/1.0",
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    console.error(`[Asaas Webhook] Erro ao consultar ${path}:`, err);
+    return null;
+  }
+}
 
 async function syncCouponUsesForConfirmedBookings(bookingIds: string[]) {
   try {
@@ -147,23 +236,23 @@ export async function POST(request: Request) {
 
     const paymentId = String(payment.id);
     const externalRef = String(payment.externalReference || "");
+    const paymentDesc = String(payment.description || "");
     const isSubscriptionPayment =
-      Boolean(payment.subscription) || externalRef.startsWith("sub_");
+      Boolean(payment.subscription) ||
+      externalRef.startsWith("sub_") ||
+      /fusion\s*pass|assinatura/i.test(paymentDesc);
 
     console.log(
       `[Asaas Webhook] Evento: ${event} | Pagamento: ${paymentId} | Tipo: ${isSubscriptionPayment ? "Assinatura" : "Reserva"}`,
     );
 
     if (event === "PAYMENT_RECEIVED" || event === "PAYMENT_CONFIRMED") {
-      // CENÁRIO A: ASSINATURA RECORRENTE FUSION PASS+
       if (isSubscriptionPayment) {
         const idempotencyTag = `[Asaas:${paymentId}]`;
         const { data: existingTx } = await supabaseAdmin
           .from("wallet_transactions")
           .select("id")
-          .or(
-            `description.ilike.%${idempotencyTag}%,description.ilike.%(${paymentId})%`,
-          )
+          .ilike("description", `%${idempotencyTag}%`)
           .limit(1);
 
         if (existingTx && existingTx.length > 0) {
@@ -176,16 +265,25 @@ export async function POST(request: Request) {
           });
         }
 
-        let userId = "";
-        let tier = "start";
-        let hours = 0;
+        let { userId, tier, hours } = parseSubExternalReference(externalRef);
+        let subscriptionDescription = paymentDesc;
 
-        if (externalRef.startsWith("sub_")) {
-          const parts = externalRef.split("_");
-          if (parts.length >= 4) {
-            userId = parts[1];
-            tier = parts[2].toLowerCase().trim();
-            hours = Number(parts[3].replace(/\D/g, "")) || 0;
+        if ((!userId || hours <= 0) && payment.subscription) {
+          const asaasSub = await fetchAsaasJson(
+            `/subscriptions/${payment.subscription}`,
+          );
+          if (asaasSub) {
+            if (asaasSub.description) {
+              subscriptionDescription = String(asaasSub.description);
+            }
+            const parsedFromSub = parseSubExternalReference(
+              asaasSub.externalReference,
+            );
+            if (!userId && parsedFromSub.userId) userId = parsedFromSub.userId;
+            if (parsedFromSub.hours > 0) {
+              tier = parsedFromSub.tier;
+              hours = parsedFromSub.hours;
+            }
           }
         }
 
@@ -196,25 +294,72 @@ export async function POST(request: Request) {
             .eq("asaas_subscription_id", payment.subscription)
             .maybeSingle();
           if (subRecord) {
-            userId = subRecord.user_id;
-            tier = String(subRecord.tier || "start").toLowerCase().trim();
-            hours = Number(subRecord.hours || 0);
+            if (!userId) userId = subRecord.user_id;
+            if (hours <= 0) {
+              tier = normalizeTier(subRecord.tier);
+              hours = Number(subRecord.hours || 0);
+            }
+          }
+        }
+
+        if (!userId && payment.customer) {
+          const asaasCustomer = await fetchAsaasJson(
+            `/customers/${payment.customer}`,
+          );
+          if (asaasCustomer) {
+            const customerEmail = String(asaasCustomer.email || "").trim();
+            const customerCpf = String(asaasCustomer.cpfCnpj || "").replace(
+              /\D/g,
+              "",
+            );
+
+            if (customerCpf) {
+              const { data: profByCpf } = await supabaseAdmin
+                .from("profiles")
+                .select("id")
+                .eq("cpf", customerCpf)
+                .maybeSingle();
+              if (profByCpf?.id) userId = profByCpf.id;
+            }
+
+            if (!userId && customerEmail) {
+              const { data: profByEmail } = await supabaseAdmin
+                .from("profiles")
+                .select("id")
+                .ilike("email", customerEmail)
+                .maybeSingle();
+              if (profByEmail?.id) userId = profByEmail.id;
+            }
+          }
+        }
+
+        if (hours <= 0 && subscriptionDescription) {
+          const parsedDesc = parseTierAndHoursFromDescription(
+            subscriptionDescription,
+          );
+          if (parsedDesc.hours > 0) {
+            hours = parsedDesc.hours;
+            tier = parsedDesc.tier;
           }
         }
 
         if (!userId || hours <= 0) {
-          console.warn(
-            `[Asaas Webhook] Não foi possível identificar o usuário/horas para a assinatura ${payment.subscription || externalRef}`,
+          console.error(
+            `[Asaas Webhook] Assinatura sem identificação completa | paymentId=${paymentId} | subscription=${payment.subscription || "none"} | externalRef=${externalRef || "none"}`,
           );
-          return NextResponse.json({
-            received: true,
-            warning: "Assinatura sem referência de usuário identificada.",
-          });
+          return NextResponse.json(
+            {
+              error:
+                "Assinatura sem referência de usuário ou horas identificada.",
+            },
+            { status: 422 },
+          );
         }
 
         const priceBrl = Number(payment.value || 0);
         const unitHourlyRate =
-          hours > 0 && priceBrl > 0 ? (priceBrl / hours).toFixed(2) : "0.00";
+          hours > 0 && priceBrl > 0 ? (priceBrl / hours).toFixed(4) : "0.0000";
+        const paidTag = priceBrl > 0 ? `[Paid:${priceBrl.toFixed(2)}]` : "";
         const rateTag =
           Number(unitHourlyRate) > 0 ? `[Rate:${unitHourlyRate}]` : "";
         const viaTag =
@@ -228,12 +373,25 @@ export async function POST(request: Request) {
           .eq("user_id", userId)
           .eq("status", "ACTIVE");
 
-        await supabaseAdmin.from("subscriptions").insert({
-          user_id: userId,
-          tier,
-          hours,
-          status: "ACTIVE",
-        });
+        const { data: insertedSub } = await supabaseAdmin
+          .from("subscriptions")
+          .insert({
+            user_id: userId,
+            tier,
+            hours,
+            status: "ACTIVE",
+          })
+          .select("id")
+          .maybeSingle();
+
+        if (insertedSub?.id && payment.subscription) {
+          try {
+            await supabaseAdmin
+              .from("subscriptions")
+              .update({ asaas_subscription_id: String(payment.subscription) })
+              .eq("id", insertedSub.id);
+          } catch {}
+        }
 
         const expiresAt = new Date(
           Date.now() + 30 * 24 * 60 * 60 * 1000,
@@ -245,7 +403,7 @@ export async function POST(request: Request) {
             amount: hours,
             type: "package_purchase",
             tier,
-            description: `Assinatura Fusion Pass (${tier.toUpperCase()}) - +${hours}h ${viaTag} ${rateTag} ${idempotencyTag}`,
+            description: `Assinatura Fusion Pass (${tier.toUpperCase()}) - +${hours}h ${viaTag} ${paidTag} ${rateTag} ${idempotencyTag}`,
             expires_at: expiresAt,
           });
         if (walletErr) {
@@ -285,7 +443,6 @@ export async function POST(request: Request) {
         });
       }
 
-      // CENÁRIO B: RESERVA AVULSA DE SALA
       let bookingId = externalRef || null;
       if (!bookingId) {
         const { data: existingBooking } = await supabaseAdmin
