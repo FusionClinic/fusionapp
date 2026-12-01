@@ -59,6 +59,12 @@ function getAsaasConfig() {
   return { apiKey, apiUrl };
 }
 
+function getNextMonthDateIso(): string {
+  return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .split("T")[0];
+}
+
 async function syncCouponUsesForConfirmedBookings(bookingIds: string[]) {
   try {
     if (!bookingIds || bookingIds.length === 0) return;
@@ -179,6 +185,7 @@ async function activateSubscriptionAndCreditWallet(params: {
   subscriptionId?: string;
   paymentMethod: string;
   packageName?: string;
+  nextDueDate?: string;
 }) {
   const {
     userId,
@@ -189,6 +196,7 @@ async function activateSubscriptionAndCreditWallet(params: {
     subscriptionId,
     paymentMethod,
     packageName,
+    nextDueDate,
   } = params;
   const normalizedTier = String(tier || "start").toLowerCase().trim();
   const numHours = Math.max(1, Number(hours || 1));
@@ -212,30 +220,52 @@ async function activateSubscriptionAndCreditWallet(params: {
     return { alreadyCredited: true };
   }
 
+  const resolvedAsaasSubId = String(subscriptionId || paymentId);
+  const resolvedNextDueDate =
+    nextDueDate && /^\d{4}-\d{2}-\d{2}$/.test(nextDueDate)
+      ? nextDueDate
+      : getNextMonthDateIso();
+
   await supabaseAdmin
     .from("subscriptions")
     .update({ status: "INACTIVE" })
     .eq("user_id", userId)
     .eq("status", "ACTIVE");
 
-  const { data: insertedSub } = await supabaseAdmin
+  const { data: existingSub } = await supabaseAdmin
     .from("subscriptions")
-    .insert({
-      user_id: userId,
-      tier: normalizedTier,
-      hours: numHours,
-      status: "ACTIVE",
-    })
     .select("id")
+    .eq("asaas_subscription_id", resolvedAsaasSubId)
     .maybeSingle();
 
-  if (insertedSub?.id && subscriptionId) {
-    try {
-      await supabaseAdmin
-        .from("subscriptions")
-        .update({ asaas_subscription_id: subscriptionId })
-        .eq("id", insertedSub.id);
-    } catch {}
+  if (existingSub?.id) {
+    const { error: subUpdateErr } = await supabaseAdmin
+      .from("subscriptions")
+      .update({
+        user_id: userId,
+        tier: normalizedTier,
+        hours: numHours,
+        status: "ACTIVE",
+        next_due_date: resolvedNextDueDate,
+      })
+      .eq("id", existingSub.id);
+    if (subUpdateErr) {
+      console.error("[Checkout] Erro ao atualizar assinatura:", subUpdateErr);
+    }
+  } else {
+    const { error: subInsertErr } = await supabaseAdmin
+      .from("subscriptions")
+      .insert({
+        user_id: userId,
+        asaas_subscription_id: resolvedAsaasSubId,
+        tier: normalizedTier,
+        hours: numHours,
+        status: "ACTIVE",
+        next_due_date: resolvedNextDueDate,
+      });
+    if (subInsertErr) {
+      console.error("[Checkout] Erro ao inserir assinatura:", subInsertErr);
+    }
   }
 
   const expiresAt = new Date(
@@ -257,16 +287,24 @@ async function activateSubscriptionAndCreditWallet(params: {
     throw new Error(`Erro ao creditar carteira: ${walletErr.message}`);
   }
 
-  try {
-    await supabaseAdmin.from("notifications").insert({
-      user_id: userId,
-      type: "subscription_active",
-      title: "Seu Fusion Pass+ está Ativo!",
-      content: `Foram liberadas +${numHours}h (${normalizedTier.toUpperCase()}) na sua carteira digital.`,
-      link: "/dashboard",
-      is_read: false,
-    });
-  } catch {}
+  const tierDisplay =
+    normalizedTier === "master"
+      ? "PREMIUM"
+      : normalizedTier === "vip"
+        ? "VIP"
+        : "BASIC";
+
+  const { error: notifErr } = await supabaseAdmin.from("notifications").insert({
+    user_id: userId,
+    type: "subscription_active",
+    title: "Seu Fusion Pass+ está Ativo!",
+    content: `Foram liberadas +${numHours}h (${tierDisplay}) na sua carteira digital.`,
+    link: "/dashboard",
+    is_read: false,
+  });
+  if (notifErr) {
+    console.error("[Checkout] Erro ao gravar notificação:", notifErr);
+  }
 
   await sendPaymentNotificationEmails({
     userId,
@@ -275,7 +313,9 @@ async function activateSubscriptionAndCreditWallet(params: {
     tier: normalizedTier,
     paymentMethod,
     description: `${packageName || "Fusion Pass+"} (${numHours}h/mês)`,
-  }).catch(console.error);
+  }).catch((err) =>
+    console.error("[Checkout] Erro ao enviar e-mail de pagamento:", err),
+  );
 
   return { alreadyCredited: false };
 }
@@ -395,7 +435,7 @@ export async function GET(request: Request) {
             .in("id", confirmedIds);
 
           await syncCouponUsesForConfirmedBookings(confirmedIds);
-          sendBookingNotificationEmails(bookingId).catch(console.error);
+          await sendBookingNotificationEmails(bookingId).catch(console.error);
           return NextResponse.json({ confirmed: true, status: "confirmed" });
         }
       }
@@ -432,16 +472,6 @@ async function getOrCreateAsaasCustomer(params: {
     throw new Error(
       "Informe um CPF válido (11 dígitos) para concluir a operação.",
     );
-  }
-
-  const profileUpdates: Record<string, any> = {};
-  if (!profile?.cpf && cleanCpf) profileUpdates.cpf = cleanCpf;
-  if (!profile?.cep && cleanCep) profileUpdates.cep = cleanCep;
-  if (Object.keys(profileUpdates).length > 0) {
-    await supabaseAdmin
-      .from("profiles")
-      .update(profileUpdates)
-      .eq("id", userId);
   }
 
   let asaasCustomerId = "";
@@ -494,6 +524,19 @@ async function getOrCreateAsaasCustomer(params: {
     asaasCustomerId = customerResult.id;
   }
 
+  const profileUpdates: Record<string, any> = {};
+  if (!profile?.cpf && cleanCpf) profileUpdates.cpf = cleanCpf;
+  if (!profile?.cep && cleanCep) profileUpdates.cep = cleanCep;
+  if (!profile?.asaas_customer_id && asaasCustomerId) {
+    profileUpdates.asaas_customer_id = asaasCustomerId;
+  }
+  if (Object.keys(profileUpdates).length > 0) {
+    await supabaseAdmin
+      .from("profiles")
+      .update(profileUpdates)
+      .eq("id", userId);
+  }
+
   return { asaasCustomerId, cleanCpf, cleanCep };
 }
 
@@ -532,7 +575,7 @@ export async function POST(request: Request) {
     const { data: profile } = await supabaseAdmin
       .from("profiles")
       .select(
-        "full_name, email, cpf, cep, address_number, phone, whatsapp, cc_token, cc_last4, cc_brand",
+        "full_name, email, cpf, cep, address_number, phone, whatsapp, asaas_customer_id, cc_token, cc_last4, cc_brand",
       )
       .eq("id", user.id)
       .single();
@@ -1046,7 +1089,9 @@ export async function POST(request: Request) {
           .in("id", targetIds);
 
         await syncCouponUsesForConfirmedBookings(targetIds);
-        sendBookingNotificationEmails(primaryBookingId).catch(console.error);
+        await sendBookingNotificationEmails(primaryBookingId).catch(
+          console.error,
+        );
         return NextResponse.json({
           success: true,
           paymentId: paymentResult.id,

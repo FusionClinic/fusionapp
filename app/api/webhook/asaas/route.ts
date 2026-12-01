@@ -40,6 +40,12 @@ function getAsaasConfig() {
   return { apiKey, apiUrl };
 }
 
+function getNextMonthDateIso(): string {
+  return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .split("T")[0];
+}
+
 function normalizeTier(raw?: string | null): string {
   const t = String(raw || "start")
     .toLowerCase()
@@ -267,6 +273,7 @@ export async function POST(request: Request) {
 
         let { userId, tier, hours } = parseSubExternalReference(externalRef);
         let subscriptionDescription = paymentDesc;
+        let nextDueDateFromAsaas: string | null = null;
 
         if ((!userId || hours <= 0) && payment.subscription) {
           const asaasSub = await fetchAsaasJson(
@@ -275,6 +282,12 @@ export async function POST(request: Request) {
           if (asaasSub) {
             if (asaasSub.description) {
               subscriptionDescription = String(asaasSub.description);
+            }
+            if (
+              asaasSub.nextDueDate &&
+              /^\d{4}-\d{2}-\d{2}$/.test(String(asaasSub.nextDueDate))
+            ) {
+              nextDueDateFromAsaas = String(asaasSub.nextDueDate);
             }
             const parsedFromSub = parseSubExternalReference(
               asaasSub.externalReference,
@@ -299,6 +312,17 @@ export async function POST(request: Request) {
               tier = normalizeTier(subRecord.tier);
               hours = Number(subRecord.hours || 0);
             }
+          }
+        }
+
+        if (!userId && payment.customer) {
+          const { data: profByAsaasId } = await supabaseAdmin
+            .from("profiles")
+            .select("id")
+            .eq("asaas_customer_id", String(payment.customer))
+            .maybeSingle();
+          if (profByAsaasId?.id) {
+            userId = profByAsaasId.id;
           }
         }
 
@@ -367,30 +391,56 @@ export async function POST(request: Request) {
             ? "[Via:PIX]"
             : "[Via:CARTAO]";
 
+        const resolvedAsaasSubId = String(payment.subscription || paymentId);
+        const resolvedNextDueDate =
+          nextDueDateFromAsaas || getNextMonthDateIso();
+
         await supabaseAdmin
           .from("subscriptions")
           .update({ status: "INACTIVE" })
           .eq("user_id", userId)
           .eq("status", "ACTIVE");
 
-        const { data: insertedSub } = await supabaseAdmin
+        const { data: existingSub } = await supabaseAdmin
           .from("subscriptions")
-          .insert({
-            user_id: userId,
-            tier,
-            hours,
-            status: "ACTIVE",
-          })
           .select("id")
+          .eq("asaas_subscription_id", resolvedAsaasSubId)
           .maybeSingle();
 
-        if (insertedSub?.id && payment.subscription) {
-          try {
-            await supabaseAdmin
-              .from("subscriptions")
-              .update({ asaas_subscription_id: String(payment.subscription) })
-              .eq("id", insertedSub.id);
-          } catch {}
+        if (existingSub?.id) {
+          const { error: subUpdateErr } = await supabaseAdmin
+            .from("subscriptions")
+            .update({
+              user_id: userId,
+              tier,
+              hours,
+              status: "ACTIVE",
+              next_due_date: resolvedNextDueDate,
+            })
+            .eq("id", existingSub.id);
+          if (subUpdateErr) {
+            console.error(
+              "[Asaas Webhook] Erro ao atualizar assinatura:",
+              subUpdateErr,
+            );
+          }
+        } else {
+          const { error: subInsertErr } = await supabaseAdmin
+            .from("subscriptions")
+            .insert({
+              user_id: userId,
+              asaas_subscription_id: resolvedAsaasSubId,
+              tier,
+              hours,
+              status: "ACTIVE",
+              next_due_date: resolvedNextDueDate,
+            });
+          if (subInsertErr) {
+            console.error(
+              "[Asaas Webhook] Erro ao inserir assinatura:",
+              subInsertErr,
+            );
+          }
         }
 
         const expiresAt = new Date(
@@ -414,16 +464,25 @@ export async function POST(request: Request) {
           throw walletErr;
         }
 
-        try {
-          await supabaseAdmin.from("notifications").insert({
+        const tierDisplay =
+          tier === "master" ? "PREMIUM" : tier === "vip" ? "VIP" : "BASIC";
+
+        const { error: notifErr } = await supabaseAdmin
+          .from("notifications")
+          .insert({
             user_id: userId,
             type: "subscription_active",
             title: "Créditos do Fusion Pass+ Liberados!",
-            content: `Seu pagamento foi confirmado e adicionamos +${hours}h (${tier.toUpperCase()}) na sua carteira.`,
+            content: `Seu pagamento foi confirmado e adicionamos +${hours}h (${tierDisplay}) na sua carteira.`,
             link: "/dashboard",
             is_read: false,
           });
-        } catch {}
+        if (notifErr) {
+          console.error(
+            "[Asaas Webhook] Erro ao gravar notificação de assinatura:",
+            notifErr,
+          );
+        }
 
         await sendPaymentNotificationEmails({
           userId,
@@ -431,8 +490,10 @@ export async function POST(request: Request) {
           creditsAdded: hours,
           tier,
           paymentMethod: payment.billingType || "Assinatura Asaas",
-          description: `Assinatura Fusion Pass+ (${hours}h - ${tier.toUpperCase()})`,
-        }).catch(console.error);
+          description: `Assinatura Fusion Pass+ (${hours}h - ${tierDisplay})`,
+        }).catch((err) =>
+          console.error("[Asaas Webhook] Erro ao enviar e-mail:", err),
+        );
 
         console.log(
           `[Asaas Webhook] +${hours}h (${tier}) creditadas com sucesso para o usuário ${userId}.`,
@@ -501,15 +562,23 @@ export async function POST(request: Request) {
 
         if (!wasAlreadyConfirmed) {
           if (updatedBooking?.user_id) {
-            await supabaseAdmin.from("notifications").insert({
-              user_id: updatedBooking.user_id,
-              type: "booking_confirmed",
-              title: "Reserva Confirmada!",
-              content:
-                "Seu pagamento foi confirmado. Seu horário já está garantido.",
-              link: "/dashboard",
-              is_read: false,
-            });
+            const { error: bookingNotifErr } = await supabaseAdmin
+              .from("notifications")
+              .insert({
+                user_id: updatedBooking.user_id,
+                type: "booking_confirmed",
+                title: "Reserva Confirmada!",
+                content:
+                  "Seu pagamento foi confirmado. Seu horário já está garantido.",
+                link: "/dashboard",
+                is_read: false,
+              });
+            if (bookingNotifErr) {
+              console.error(
+                "[Asaas Webhook] Erro ao gravar notificação de reserva:",
+                bookingNotifErr,
+              );
+            }
           }
 
           let hostId: string | undefined = undefined;
