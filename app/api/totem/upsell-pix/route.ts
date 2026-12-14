@@ -81,7 +81,10 @@ function getBrtMonthRangeIso(now = new Date()) {
   };
 }
 
-function resolveBaseHourlyPrice(roomAddressDetails: any, startIso: string): number {
+function resolveBaseHourlyPrice(
+  roomAddressDetails: any,
+  startIso: string,
+): number {
   let addr = roomAddressDetails || {};
   if (typeof addr === "string") {
     try {
@@ -145,8 +148,10 @@ async function getOrCreateAsaasCustomer(params: {
         email: profile?.email || undefined,
         cpfCnpj: cleanCpf,
         mobilePhone:
-          String(profile?.whatsapp || profile?.phone || "").replace(/\D/g, "") ||
-          undefined,
+          String(profile?.whatsapp || profile?.phone || "").replace(
+            /\D/g,
+            "",
+          ) || undefined,
         notificationDisabled: true,
       }),
     });
@@ -195,8 +200,12 @@ export async function GET(request: Request) {
       return NextResponse.json({ confirmed: true, status: booking.status });
     }
 
-    if (booking.status === "cancelled") {
-      return NextResponse.json({ confirmed: false, status: "cancelled" });
+    if (
+      booking.status === "cancelled" ||
+      booking.status === "payment_expired" ||
+      booking.status === "payment_failed"
+    ) {
+      return NextResponse.json({ confirmed: false, status: booking.status });
     }
 
     if (booking.asaas_payment_id) {
@@ -225,6 +234,21 @@ export async function GET(request: Request) {
 
           sendBookingNotificationEmails(booking.id).catch(console.error);
           return NextResponse.json({ confirmed: true, status: "confirmed" });
+        }
+
+        if (
+          paymentData.status === "OVERDUE" ||
+          paymentData.status === "DELETED"
+        ) {
+          await supabaseAdmin
+            .from("bookings")
+            .update({ status: "payment_expired" })
+            .eq("id", booking.id)
+            .eq("status", "pending_payment");
+          return NextResponse.json({
+            confirmed: false,
+            status: "payment_expired",
+          });
         }
       }
     }
@@ -404,7 +428,11 @@ export async function POST(request: Request) {
       .from("bookings")
       .select("id, status, user_id, created_at, asaas_payment_id, booking_origin")
       .eq("room_id", baseBooking.room_id)
-      .not("status", "in", "(cancelled,no_show)")
+      .not(
+        "status",
+        "in",
+        "(cancelled,no_show,payment_expired,payment_failed)",
+      )
       .lt("start_time", nextEndIso)
       .gt("end_time", nextStartIso);
 
@@ -420,7 +448,10 @@ export async function POST(request: Request) {
       }
 
       if (c.status === "pending_payment") {
-        if (c.user_id === baseBooking.user_id && c.booking_origin === "totem_30off") {
+        if (
+          c.user_id === baseBooking.user_id &&
+          c.booking_origin === "totem_30off"
+        ) {
           if (c.asaas_payment_id) {
             await fetch(`${apiUrl}/payments/${c.asaas_payment_id}`, {
               method: "DELETE",
@@ -432,8 +463,9 @@ export async function POST(request: Request) {
           }
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "cancelled" })
-            .eq("id", c.id);
+            .update({ status: "payment_expired" })
+            .eq("id", c.id)
+            .eq("status", "pending_payment");
           continue;
         }
 
@@ -550,7 +582,7 @@ export async function POST(request: Request) {
     if (!createPaymentRes.ok) {
       await supabaseAdmin
         .from("bookings")
-        .update({ status: "cancelled" })
+        .update({ status: "payment_failed" })
         .eq("id", newBooking.id);
       throw new Error(
         paymentResult.errors?.[0]?.description ||
@@ -576,7 +608,7 @@ export async function POST(request: Request) {
     if (!pixRes.ok || !pixData.encodedImage) {
       await supabaseAdmin
         .from("bookings")
-        .update({ status: "cancelled" })
+        .update({ status: "payment_failed" })
         .eq("id", newBooking.id);
       throw new Error("Erro ao obter QR Code PIX do Asaas.");
     }
@@ -650,10 +682,11 @@ export async function DELETE(request: Request) {
 
     await supabaseAdmin
       .from("bookings")
-      .update({ status: "cancelled" })
-      .eq("id", booking.id);
+      .update({ status: "payment_expired" })
+      .eq("id", booking.id)
+      .eq("status", "pending_payment");
 
-    return NextResponse.json({ cancelled: true });
+    return NextResponse.json({ cancelled: true, status: "payment_expired" });
   } catch (err: any) {
     return NextResponse.json(
       { error: err.message || "Erro ao cancelar cobrança." },

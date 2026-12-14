@@ -616,18 +616,27 @@ export async function POST(request: Request) {
       }
     }
 
-    if (
-      event === "PAYMENT_OVERDUE" ||
-      event === "PAYMENT_DELETED" ||
-      event === "PAYMENT_REFUNDED"
-    ) {
+    if (event === "PAYMENT_OVERDUE" || event === "PAYMENT_DELETED") {
+      if (!isSubscriptionPayment) {
+        await supabaseAdmin
+          .from("bookings")
+          .update({ status: "payment_expired" })
+          .eq("asaas_payment_id", paymentId)
+          .eq("status", "pending_payment");
+        console.log(
+          `[Asaas Webhook] Pagamento de reserva ${paymentId} não efetuado (${event}). Marcado como payment_expired.`,
+        );
+      }
+    }
+
+    if (event === "PAYMENT_REFUNDED") {
       if (!isSubscriptionPayment) {
         await supabaseAdmin
           .from("bookings")
           .update({ status: "cancelled" })
           .eq("asaas_payment_id", paymentId);
         console.log(
-          `[Asaas Webhook] Pagamento de reserva ${paymentId} cancelado/vencido. Reservas liberadas.`,
+          `[Asaas Webhook] Pagamento de reserva ${paymentId} estornado. Marcado como cancelled.`,
         );
       }
     }

@@ -1,4 +1,3 @@
-// components/checkout-modal.tsx
 "use client";
 
 import { useState, useEffect } from "react";
@@ -121,6 +120,16 @@ const formatCEP = (val: string) => {
     .replace(/^(\d{5})(\d)/, "$1-$2")
     .slice(0, 9);
 };
+
+function getTerminalErrorMessage(status: string): string {
+  if (status === "payment_expired") {
+    return "O prazo do pagamento expirou e o pagamento não foi efetuado. Inicie uma nova reserva para gerar outro código.";
+  }
+  if (status === "payment_failed") {
+    return "O pagamento foi recusado pela operadora. Tente novamente com outro método de pagamento.";
+  }
+  return "Esta reserva foi cancelada.";
+}
 
 export function CheckoutModal({
   isOpen,
@@ -253,16 +262,20 @@ export function CheckoutModal({
       if (isChecking) return;
       isChecking = true;
       try {
-        const res = await fetch(`/api/checkout?bookingId=${activeBookingId}`);
+        const res = await fetch(`/api/checkout?bookingId=${activeBookingId}`, {
+          cache: "no-store",
+        });
         const data = await res.json();
         if (data.confirmed || data.status === "confirmed") {
           setStep("success");
           setShowCloseConfirm(false);
           if (onSuccess) onSuccess();
-        } else if (data.status === "cancelled") {
-          setErrorMessage(
-            "O tempo limite esgotou e a sua reserva foi cancelada.",
-          );
+        } else if (
+          data.status === "cancelled" ||
+          data.status === "payment_expired" ||
+          data.status === "payment_failed"
+        ) {
+          setErrorMessage(getTerminalErrorMessage(data.status));
           setStep("error");
           setShowCloseConfirm(false);
         }
@@ -284,12 +297,17 @@ export function CheckoutModal({
           filter: `id=eq.${activeBookingId}`,
         },
         (payload: any) => {
-          if (payload.new && payload.new.status === "confirmed") {
+          const nextStatus = payload.new?.status;
+          if (nextStatus === "confirmed") {
             setStep("success");
             setShowCloseConfirm(false);
             if (onSuccess) onSuccess();
-          } else if (payload.new && payload.new.status === "cancelled") {
-            setErrorMessage("Reserva cancelada (Tempo esgotado ou recusado).");
+          } else if (
+            nextStatus === "cancelled" ||
+            nextStatus === "payment_expired" ||
+            nextStatus === "payment_failed"
+          ) {
+            setErrorMessage(getTerminalErrorMessage(nextStatus));
             setStep("error");
             setShowCloseConfirm(false);
           } else {
@@ -321,9 +339,15 @@ export function CheckoutModal({
       const remaining = Math.max(0, Math.floor((expiresAt - now) / 1000));
       setTimeLeft(remaining);
       if (remaining === 0) {
-        setErrorMessage(
-          "O código PIX expirou. Por favor, inicie a reserva novamente.",
-        );
+        if (step === "pix") {
+          setErrorMessage(
+            "O tempo de espera na tela expirou e o pagamento ainda não foi confirmado. Caso você já tenha pago no banco, sua reserva será confirmada automaticamente em instantes.",
+          );
+        } else {
+          setErrorMessage(
+            "O tempo limite para concluir a reserva esgotou. Inicie a seleção novamente.",
+          );
+        }
         setStep("error");
       }
     }, 1000);
@@ -487,7 +511,7 @@ export function CheckoutModal({
         textArea.select();
         try {
           document.execCommand("copy");
-        } catch (err) {
+        } catch {
           throw new Error("Cópia não suportada pelo navegador.");
         } finally {
           document.body.removeChild(textArea);
@@ -499,7 +523,7 @@ export function CheckoutModal({
         title: "Copiado!",
         description: "Código Pix copiado para a área de transferência.",
       });
-    } catch (error) {
+    } catch {
       toast({
         variant: "destructive",
         title: "Atenção",
@@ -588,7 +612,6 @@ export function CheckoutModal({
 
           {step === "confirm" && (
             <div className="grid grid-cols-1 md:grid-cols-2 overflow-y-auto">
-              {/* LADO ESQUERDO */}
               <div className="p-6 md:p-8 bg-slate-50 border-b md:border-b-0 md:border-r border-slate-100 flex flex-col">
                 <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider mb-6">
                   Detalhes do Espaço
@@ -624,7 +647,6 @@ export function CheckoutModal({
                     </div>
                   </div>
 
-                  {/* MÓDULO DE CUPOM */}
                   <div className="bg-white border border-slate-200 p-5 rounded-xl shadow-sm mb-6">
                     <h4 className="text-xs font-bold text-slate-900 flex items-center justify-between mb-3">
                       <span className="flex items-center gap-1.5">
@@ -738,7 +760,6 @@ export function CheckoutModal({
                 </div>
               </div>
 
-              {/* LADO DIREITO */}
               <div className="p-6 md:p-8 flex flex-col bg-white">
                 <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider mb-6">
                   Resumo de Compra
@@ -1177,7 +1198,6 @@ export function CheckoutModal({
                   </div>
                 </div>
 
-                {/* CHECKBOX OBRIGATÓRIO DE ACEITE DO REGULAMENTO DA CAMPANHA */}
                 {requiresCampaignAcceptance && (
                   <div
                     className={`mb-4 p-3.5 rounded-xl border transition-colors ${
@@ -1383,7 +1403,6 @@ export function CheckoutModal({
             </div>
           )}
 
-          {/* TELA DE ERRO DEDICADA */}
           {step === "error" && (
             <div className="flex flex-col h-full bg-white relative justify-center items-center px-6 py-12 md:py-20 animate-in zoom-in-95 duration-300">
               <button
@@ -1396,14 +1415,14 @@ export function CheckoutModal({
                 <XCircle className="w-12 h-12 text-red-600" />
               </div>
               <h2 className="text-3xl font-black text-slate-900 mb-3 text-center">
-                Pagamento não aprovado
+                Pagamento não concluído
               </h2>
               <div className="bg-red-50 border border-red-100 p-4 rounded-xl mb-8 w-full max-w-sm">
                 <div className="flex items-start gap-3">
                   <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
                   <p className="text-sm font-medium text-red-800 leading-relaxed">
                     {errorMessage ||
-                      "Houve um problema com a autorização do seu pagamento. Verifique seus dados ou contate o banco."}
+                      "Não foi possível concluir o pagamento. Tente novamente ou escolha outra forma de pagamento."}
                   </p>
                 </div>
               </div>
@@ -1412,20 +1431,19 @@ export function CheckoutModal({
                   onClick={() => setStep("confirm")}
                   className="w-full h-14 bg-slate-900 hover:bg-slate-800 text-white font-black rounded-xl text-lg shadow-md transition-all active:scale-95"
                 >
-                  Tentar outro cartão
+                  Tentar novamente
                 </Button>
                 <Button
                   variant="ghost"
                   onClick={onClose}
                   className="w-full h-12 text-slate-500 font-bold rounded-xl hover:bg-slate-100"
                 >
-                  Cancelar reserva
+                  Fechar
                 </Button>
               </div>
             </div>
           )}
 
-          {/* RECIBO DIGITAL: SUCESSO PERSISTENTE */}
           {step === "success" && (
             <div className="flex flex-col h-full bg-white relative items-center px-6 py-10 md:py-16 animate-in zoom-in-95 duration-300 overflow-y-auto">
               <button
@@ -1496,11 +1514,12 @@ export function CheckoutModal({
             <div className="absolute inset-0 z-[400] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
               <div className="bg-white rounded-3xl p-6 w-full max-w-sm text-center shadow-2xl animate-in zoom-in-95">
                 <h3 className="text-xl font-black text-slate-900 mb-2">
-                  Cancelar pagamento?
+                  Sair da tela de pagamento?
                 </h3>
                 <p className="text-sm font-medium text-slate-500 mb-6">
-                  Se já efetuou o pagamento no seu banco, aguarde alguns
-                  segundos nesta tela. A confirmação é automática.
+                  Se você já pagou no banco, aguarde alguns segundos nesta tela
+                  para confirmação imediata. Caso saia sem pagar, o pedido
+                  ficará pendente até expirar.
                 </p>
                 <div className="flex flex-col gap-3">
                   <Button
@@ -1514,7 +1533,7 @@ export function CheckoutModal({
                     variant="ghost"
                     className="w-full h-12 text-slate-500 font-bold rounded-xl hover:bg-slate-100"
                   >
-                    Sim, cancelar reserva
+                    Fechar tela de pagamento
                   </Button>
                 </div>
               </div>

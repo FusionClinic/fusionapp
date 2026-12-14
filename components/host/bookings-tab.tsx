@@ -1,4 +1,3 @@
-// components/host/bookings-tab.tsx
 "use client";
 
 import { useState, useEffect } from "react";
@@ -33,7 +32,7 @@ import {
 import { format, isToday, isBefore, startOfToday, isTomorrow } from "date-fns";
 import { ptBR } from "date-fns/locale";
 
-const GATEWAY_FEE_RATE = 0.04; // 4% de taxa de gateway deduzida antes do split
+const GATEWAY_FEE_RATE = 0.04;
 
 interface BookingUI {
   id: string;
@@ -126,8 +125,6 @@ export function HostBookingsTab() {
     "all" | "marketplace" | "contract"
   >("all");
   const [searchQuery, setSearchQuery] = useState("");
-
-  // Estado para abrir o Modal do Ícone (i) de Observações
   const [selectedNoteBooking, setSelectedNoteBooking] =
     useState<BookingUI | null>(null);
 
@@ -348,10 +345,15 @@ export function HostBookingsTab() {
           const bookingNotes = b.notes || b.admin_notes || null;
 
           let type: "hoje" | "proximos" | "historico" = "proximos";
-          if (isToday(startDate)) {
-            type = "hoje";
-          } else if (isBefore(startDate, startOfToday())) {
+          if (
+            ["payment_expired", "payment_failed", "cancelled"].includes(
+              b.status,
+            ) ||
+            isBefore(startDate, startOfToday())
+          ) {
             type = "historico";
+          } else if (isToday(startDate)) {
+            type = "hoje";
           }
 
           let dateStr = format(startDate, "dd MMM", { locale: ptBR });
@@ -360,9 +362,16 @@ export function HostBookingsTab() {
 
           let statusStr = b.status;
           if (b.status === "confirmed") statusStr = "Confirmado";
-          else if (b.status === "pending_payment") statusStr = "Pendente";
+          else if (b.status === "in_progress") statusStr = "Em andamento";
+          else if (b.status === "pending_payment")
+            statusStr = "Pagamento pendente";
+          else if (b.status === "payment_expired")
+            statusStr = "Pagamento não efetuado";
+          else if (b.status === "payment_failed")
+            statusStr = "Pagamento recusado";
           else if (b.status === "completed") statusStr = "Concluído";
           else if (b.status === "cancelled") statusStr = "Cancelado";
+          else if (b.status === "no_show") statusStr = "Não compareceu";
 
           const linkedContract = b.contract_id
             ? contractsById.get(b.contract_id)
@@ -373,7 +382,6 @@ export function HostBookingsTab() {
               String(b.booking_origin).startsWith("contract")),
           );
 
-          // 1. Reserva de Contrato Fixo (Deduz 4% de Gateway antes do Split)
           if (isContractBooking) {
             const sessionVal =
               customAgreedVal !== null
@@ -428,7 +436,6 @@ export function HostBookingsTab() {
             ? Number(roomCohost.cohost_split_pct || 0)
             : 0;
 
-          // Função central de Split com 4% de Gateway deduzido antes dos 80% / 20%
           const computeAvulsoSplit = (grossVal: number) => {
             const gatewayFee = grossVal * GATEWAY_FEE_RATE;
             const netAfterGateway = Math.max(0, grossVal - gatewayFee);
@@ -692,6 +699,13 @@ export function HostBookingsTab() {
         </Badge>
       );
     }
+    if (rawStatus === "in_progress") {
+      return (
+        <Badge className="bg-blue-100 text-blue-700 hover:bg-blue-100 font-bold border-0">
+          <Clock className="w-3.5 h-3.5 mr-1" /> {status}
+        </Badge>
+      );
+    }
     if (rawStatus === "cancelled") {
       return (
         <Badge className="bg-red-100 text-red-700 hover:bg-red-100 font-bold border-0">
@@ -699,8 +713,22 @@ export function HostBookingsTab() {
         </Badge>
       );
     }
+    if (rawStatus === "payment_expired") {
+      return (
+        <Badge className="bg-slate-200 text-slate-700 hover:bg-slate-200 font-bold border-0">
+          <Clock className="w-3.5 h-3.5 mr-1" /> {status}
+        </Badge>
+      );
+    }
+    if (rawStatus === "payment_failed") {
+      return (
+        <Badge className="bg-rose-100 text-rose-700 hover:bg-rose-100 font-bold border-0">
+          <AlertCircle className="w-3.5 h-3.5 mr-1" /> {status}
+        </Badge>
+      );
+    }
     return (
-      <Badge className="bg-amber-100 text-amber-700 hover:bg-amber-100 font-bold border-0">
+      <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 font-bold border-0">
         <AlertCircle className="w-3.5 h-3.5 mr-1" /> {status}
       </Badge>
     );
@@ -831,7 +859,6 @@ export function HostBookingsTab() {
                           {booking.doctorName}
                         </h3>
 
-                        {/* ÍCONE (i) AO LADO DO NOME DO PROFISSIONAL */}
                         <button
                           type="button"
                           onClick={() => setSelectedNoteBooking(booking)}
@@ -954,7 +981,6 @@ export function HostBookingsTab() {
         )}
       </div>
 
-      {/* MODAL DE OBSERVAÇÃO DA RESERVA (AO CLICAR NO ÍCONE "i") */}
       <Dialog
         open={Boolean(selectedNoteBooking)}
         onOpenChange={(open) => !open && setSelectedNoteBooking(null)}

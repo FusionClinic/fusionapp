@@ -323,7 +323,7 @@ export function RoomDetail(props: RoomDetailProps) {
           "id, start_time, end_time, status, created_at, asaas_payment_id, user_id, contract_id, booking_origin",
         )
         .eq("room_id", roomData.id)
-        .neq("status", "cancelled"),
+        .not("status", "in", "(cancelled,payment_expired,payment_failed)"),
       supabase
         .from("room_contracts")
         .select(
@@ -611,7 +611,14 @@ export function RoomDetail(props: RoomDetailProps) {
         }
 
         return roomBookings.some((b: any) => {
-          if (b.status === "cancelled" || b.status === "rejected") return false;
+          if (
+            b.status === "cancelled" ||
+            b.status === "rejected" ||
+            b.status === "payment_expired" ||
+            b.status === "payment_failed"
+          ) {
+            return false;
+          }
           const isFromContract = Boolean(
             b.contract_id ||
             (b.booking_origin &&

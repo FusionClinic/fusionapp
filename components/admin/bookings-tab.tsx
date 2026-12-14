@@ -1,4 +1,3 @@
-// components/admin/bookings-tab.tsx
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
@@ -90,7 +89,12 @@ import {
 import { ptBR } from "date-fns/locale";
 import { useToast } from "@/hooks/use-toast";
 
-const GATEWAY_FEE_RATE = 0.04; // 4% de taxa de gateway sobre o valor bruto
+const GATEWAY_FEE_RATE = 0.04;
+const INACTIVE_BOOKING_STATUSES = [
+  "cancelled",
+  "payment_expired",
+  "payment_failed",
+];
 
 interface SpecialistProfile {
   id: string;
@@ -281,7 +285,6 @@ export function AdminBookingsTab({
   >("all");
   const [search, setSearch] = useState("");
 
-  // Modal de Visualização de Reserva e Opções de Cancelamento
   const [selectedBooking, setSelectedBooking] = useState<BookingInfo | null>(
     null,
   );
@@ -290,7 +293,6 @@ export function AdminBookingsTab({
   const [sendCancelEmail, setSendCancelEmail] = useState(true);
   const [shouldRefundCredits, setShouldRefundCredits] = useState(true);
 
-  // Modal de Edição de Valor & Observação da Reserva (Ícone "i" e Lápis)
   const [isEditBookingMetaOpen, setIsEditBookingMetaOpen] = useState(false);
   const [editingMetaBooking, setEditingMetaBooking] =
     useState<BookingInfo | null>(null);
@@ -298,7 +300,6 @@ export function AdminBookingsTab({
   const [editNotesInput, setEditNotesInput] = useState("");
   const [savingMeta, setSavingMeta] = useState(false);
 
-  // Modal de Perfil e Créditos
   const [selectedSpecialist, setSelectedSpecialist] =
     useState<SpecialistProfile | null>(null);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -310,7 +311,6 @@ export function AdminBookingsTab({
   const [injectReason, setInjectReason] = useState("");
   const [injectLoading, setInjectLoading] = useState(false);
 
-  // Modal de Reagendamento
   const [isRescheduleOpen, setIsRescheduleOpen] = useState(false);
   const [rescheduleDate, setRescheduleDate] = useState<Date | undefined>(
     new Date(),
@@ -323,7 +323,6 @@ export function AdminBookingsTab({
   const [selectedRescheduleRoomId, setSelectedRescheduleRoomId] =
     useState<string>("");
 
-  // Modal de Nova Reserva Manual
   const [isNewBookingOpen, setIsNewBookingOpen] = useState(false);
   const [allSpecialists, setAllSpecialists] = useState<any[]>([]);
   const [allActiveRooms, setAllActiveRooms] = useState<any[]>([]);
@@ -590,9 +589,6 @@ export function AdminBookingsTab({
           (b.booking_origin && String(b.booking_origin).startsWith("contract")),
         );
 
-        // ====================================================================
-        // 1. CONTRATOS FIXOS (DEDUZ 4% GATEWAY ANTES DO SPLIT)
-        // ====================================================================
         if (isContractBooking) {
           const contractSessionVal =
             customAgreedVal !== null
@@ -608,9 +604,8 @@ export function AdminBookingsTab({
             b.contract_id !== roomCohostContract.id,
           );
 
-          const customPlatformFeePctForSubcontract = isSubContractUnderCohost
-            ? Number(linkedContract?.platform_fee_pct ?? 20) / 100
-            : Number(linkedContract?.platform_fee_pct ?? 20) / 100;
+          const customPlatformFeePctForSubcontract =
+            Number(linkedContract?.platform_fee_pct ?? 20) / 100;
 
           const customCohostPctForSubcontract = isSubContractUnderCohost
             ? Number(linkedContract?.host_split_pct ?? 80) / 100
@@ -711,9 +706,6 @@ export function AdminBookingsTab({
           isExplicitWalletOrigin || isLegacyWalletOrigin,
         );
 
-        // ====================================================================
-        // 2. PACOTES FUSION PASS+ (DEDUZ 4% GATEWAY ANTES DO SPLIT 80/20)
-        // ====================================================================
         if (isPackageBooking) {
           const userTxs = userWalletMap.get(b.user_id) || [];
           const userSubs = userSubsMap.get(b.user_id) || [];
@@ -799,7 +791,10 @@ export function AdminBookingsTab({
           );
           const totalPlatformProfit = standardFee + downgradeSpread;
 
-          if (arbitrage.isDowngrade && b.status !== "cancelled") {
+          if (
+            arbitrage.isDowngrade &&
+            !INACTIVE_BOOKING_STATUSES.includes(b.status)
+          ) {
             const currentDg = downgradeStatsByUser.get(b.user_id) || {
               count: 0,
               spreadProfitBrl: 0,
@@ -860,9 +855,6 @@ export function AdminBookingsTab({
           };
         }
 
-        // ====================================================================
-        // 3. HORAS AVULSAS (DEDUZ 4% GATEWAY -> 80% HOST / 20% FUSION)
-        // ====================================================================
         const computeAvulsoSplitWithGateway = (grossVal: number) => {
           const gatewayFee = grossVal * GATEWAY_FEE_RATE;
           const netAfterGateway = Math.max(0, grossVal - gatewayFee);
@@ -979,9 +971,6 @@ export function AdminBookingsTab({
     }
   };
 
-  // ==========================================================================
-  // SALVAR EDIÇÃO DE VALOR E OBSERVAÇÃO DA RESERVA
-  // ==========================================================================
   const handleOpenEditBookingMeta = (booking: BookingInfo) => {
     setEditingMetaBooking(booking);
     setEditValueInput(booking.gross_value_brl.toFixed(2));
@@ -1045,7 +1034,9 @@ export function AdminBookingsTab({
   };
 
   const threePillarsAnalytics = useMemo(() => {
-    const validBookings = bookings.filter((b) => b.status !== "cancelled");
+    const validBookings = bookings.filter(
+      (b) => !INACTIVE_BOOKING_STATUSES.includes(b.status),
+    );
     const avulsoList = validBookings.filter((b) => b.subgroup === "avulso");
     const packageList = validBookings.filter((b) => b.subgroup === "package");
     const contractList = validBookings.filter((b) => b.subgroup === "contract");
@@ -1391,7 +1382,7 @@ export function AdminBookingsTab({
           "id, start_time, end_time, status, created_at, asaas_payment_id",
         )
         .eq("room_id", roomId)
-        .neq("status", "cancelled")
+        .not("status", "in", "(cancelled,payment_expired,payment_failed)")
         .lt("start_time", endIso)
         .gt("end_time", startIso);
 
@@ -1660,7 +1651,11 @@ export function AdminBookingsTab({
   };
 
   const handleCancelBooking = async () => {
-    if (!selectedBooking || selectedBooking.status === "cancelled") return;
+    if (
+      !selectedBooking ||
+      INACTIVE_BOOKING_STATUSES.includes(selectedBooking.status)
+    )
+      return;
 
     if (selectedBooking.is_contract) {
       if (
@@ -1999,24 +1994,21 @@ export function AdminBookingsTab({
     downloadCSV(csv, `Fusion_Financeiro_${startDate}_a_${endDate}.csv`);
   };
 
+  const shouldExcludeFromTotals = (status: string) =>
+    INACTIVE_BOOKING_STATUSES.includes(status) && statusFilter !== status;
+
   const totalRevenue = filteredBookings.reduce((acc, curr) => {
-    if (statusFilter !== "cancelled" && curr.status === "cancelled") {
-      return acc;
-    }
+    if (shouldExcludeFromTotals(curr.status)) return acc;
     return acc + curr.gross_value_brl;
   }, 0);
 
   const totalGatewayFeeFiltered = filteredBookings.reduce((acc, curr) => {
-    if (statusFilter !== "cancelled" && curr.status === "cancelled") {
-      return acc;
-    }
+    if (shouldExcludeFromTotals(curr.status)) return acc;
     return acc + curr.gateway_fee_brl;
   }, 0);
 
   const totalPlatformProfitFiltered = filteredBookings.reduce((acc, curr) => {
-    if (statusFilter !== "cancelled" && curr.status === "cancelled") {
-      return acc;
-    }
+    if (shouldExcludeFromTotals(curr.status)) return acc;
     return acc + curr.platform_fee_brl;
   }, 0);
 
@@ -2026,6 +2018,12 @@ export function AdminBookingsTab({
         return (
           <Badge className="bg-emerald-50 text-emerald-700 border-0 font-semibold">
             Confirmado
+          </Badge>
+        );
+      case "in_progress":
+        return (
+          <Badge className="bg-blue-50 text-blue-700 border-0 font-semibold">
+            Em andamento
           </Badge>
         );
       case "completed":
@@ -2042,8 +2040,26 @@ export function AdminBookingsTab({
         );
       case "pending_payment":
         return (
-          <Badge className="bg-amber-50 text-amber-700 border-0 font-semibold">
-            Aguardando Pagamento
+          <Badge className="bg-amber-50 text-amber-800 border-0 font-semibold">
+            Pagamento pendente
+          </Badge>
+        );
+      case "payment_expired":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-semibold">
+            Pagamento não efetuado
+          </Badge>
+        );
+      case "payment_failed":
+        return (
+          <Badge className="bg-rose-50 text-rose-700 border-0 font-semibold">
+            Pagamento recusado
+          </Badge>
+        );
+      case "no_show":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-semibold">
+            Não compareceu
           </Badge>
         );
       default:
@@ -2152,7 +2168,6 @@ export function AdminBookingsTab({
     );
   };
 
-  // Simulação em tempo real do novo valor dentro do modal de Edição
   const liveEditedGross = Math.max(
     0,
     Number(String(editValueInput).replace(",", ".")) || 0,
@@ -2167,7 +2182,6 @@ export function AdminBookingsTab({
 
   return (
     <div className="p-4 lg:p-8 animate-in fade-in duration-500 w-full pb-32 font-sans">
-      {/* CABEÇALHO E SELETOR DE VISÃO */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
         <div>
           <h1 className="text-2xl md:text-3xl font-bold text-slate-900 tracking-tight">
@@ -2219,11 +2233,7 @@ export function AdminBookingsTab({
         </div>
       </div>
 
-      {/* ================================================================== */}
-      {/* PAINEL DOS 3 SUBGRUPOS FINANCEIROS (COM TAXA GATEWAY 4%)           */}
-      {/* ================================================================== */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6">
-        {/* 1. HORAS AVULSAS */}
         <div
           onClick={() => {
             setActiveDashboardView("bookings");
@@ -2305,7 +2315,6 @@ export function AdminBookingsTab({
           </div>
         </div>
 
-        {/* 2. PACOTES FUSION PASS+ */}
         <div
           onClick={() => {
             setActiveDashboardView("bookings");
@@ -2445,7 +2454,6 @@ export function AdminBookingsTab({
           </div>
         </div>
 
-        {/* 3. CONTRATOS FIXOS */}
         <div
           onClick={() => {
             setActiveDashboardView("bookings");
@@ -2535,9 +2543,6 @@ export function AdminBookingsTab({
         </div>
       </div>
 
-      {/* ==================================================================== */}
-      {/* BARRA DE FILTROS E EXPORTAÇÃO                                        */}
-      {/* ==================================================================== */}
       <div className="bg-white border border-slate-200/90 rounded-2xl p-5 mb-6">
         <div className="flex flex-col lg:flex-row justify-between items-center gap-4">
           <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
@@ -2622,13 +2627,17 @@ export function AdminBookingsTab({
                 >
                   <option value="all">Todos os status</option>
                   <option value="confirmed">Confirmados</option>
+                  <option value="in_progress">Em andamento</option>
                   <option value="completed">Concluídos</option>
-                  <option value="pending_payment">Aguardando Pagamento</option>
+                  <option value="pending_payment">Pagamento pendente</option>
+                  <option value="payment_expired">
+                    Pagamento não efetuado
+                  </option>
+                  <option value="payment_failed">Pagamento recusado</option>
                   <option value="cancelled">Cancelados</option>
                 </select>
               </>
             ) : (
-              /* FILTROS DE INSIGHTS DE ASSINATURAS */
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl">
                   {[
@@ -2736,9 +2745,6 @@ export function AdminBookingsTab({
         </div>
       </div>
 
-      {/* ================================================================== */}
-      {/* VISÃO B: CENTRAL DE INTELIGÊNCIA DE ASSINATURAS FUSION PASS+       */}
-      {/* ================================================================== */}
       {activeDashboardView === "subscribers" ? (
         <div className="space-y-6 animate-in fade-in">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
@@ -2799,7 +2805,7 @@ export function AdminBookingsTab({
                 </p>
               </div>
               <p className="text-xs text-slate-500 mt-2">
-                Clique em "Perto de Vencer" ou "Atrasados" para cobrar no
+                Clique em “Perto de Vencer” ou “Atrasados” para cobrar no
                 WhatsApp
               </p>
             </div>
@@ -3046,9 +3052,6 @@ export function AdminBookingsTab({
           </div>
         </div>
       ) : (
-        /* ================================================================== */
-        /* VISÃO A: TABELA DE AGENDAMENTOS (COM ÍCONE "i" E EDIÇÃO DE VALOR)  */
-        /* ================================================================== */
         <div className="bg-white border border-slate-200/90 rounded-2xl overflow-hidden flex flex-col relative">
           {loading && (
             <div className="absolute inset-0 bg-white/50 backdrop-blur-xs z-10 flex items-center justify-center">
@@ -3121,7 +3124,6 @@ export function AdminBookingsTab({
                           </div>
                         </td>
 
-                        {/* COLUNA DO ESPECIALISTA COM O ÍCONE "i" DE OBSERVAÇÃO AO LADO DO NOME */}
                         <td className="px-6 py-3.5">
                           <div className="flex items-center gap-1.5">
                             <button
@@ -3187,7 +3189,6 @@ export function AdminBookingsTab({
                           {getStatusBadge(booking.status)}
                         </td>
 
-                        {/* COLUNA DE VALOR BRUTO COM BOTÃO DE EDITAR VALOR + GATEWAY 4% */}
                         <td className="px-6 py-3.5 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
                             {hasEditedPrice && (
@@ -3299,9 +3300,6 @@ export function AdminBookingsTab({
         </div>
       )}
 
-      {/* ==================================================================== */}
-      {/* MODAL RÁPIDO: EDITAR VALOR DA RESERVA & OBSERVAÇÃO (ÍCONE "i")       */}
-      {/* ==================================================================== */}
       <Dialog
         open={isEditBookingMetaOpen}
         onOpenChange={setIsEditBookingMetaOpen}
@@ -3340,7 +3338,6 @@ export function AdminBookingsTab({
                 </p>
               </div>
 
-              {/* Simulador ao vivo da regra de 4% Gateway + 80/20 */}
               <div className="p-3.5 rounded-xl bg-slate-900 text-white space-y-1.5 text-xs tabular-nums">
                 <div className="flex justify-between text-slate-300">
                   <span>Valor Bruto Informado:</span>
@@ -3417,7 +3414,6 @@ export function AdminBookingsTab({
         </DialogContent>
       </Dialog>
 
-      {/* MODAL 0: FICHA DE PERFIL DO PROFISSIONAL */}
       <Sheet open={isProfileOpen} onOpenChange={setIsProfileOpen}>
         <SheetContent className="overflow-y-auto w-full sm:max-w-md">
           <SheetHeader>
@@ -3703,7 +3699,6 @@ export function AdminBookingsTab({
         </SheetContent>
       </Sheet>
 
-      {/* MODAL 1: VISUALIZAR DETALHES */}
       <Sheet open={isViewOpen} onOpenChange={setIsViewOpen}>
         <SheetContent className="overflow-y-auto w-full sm:max-w-md">
           <SheetHeader>
@@ -3917,7 +3912,7 @@ export function AdminBookingsTab({
                 </div>
               </div>
 
-              {selectedBooking.status !== "cancelled" && (
+              {!INACTIVE_BOOKING_STATUSES.includes(selectedBooking.status) && (
                 <div className="pt-6 mt-6 border-t border-slate-200 space-y-3">
                   {!selectedBooking.is_contract && (
                     <label className="flex items-start gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer hover:bg-slate-100/80 transition-colors select-none">
@@ -3989,7 +3984,6 @@ export function AdminBookingsTab({
         </SheetContent>
       </Sheet>
 
-      {/* MODAL 2: REAGENDAR */}
       <Dialog open={isRescheduleOpen} onOpenChange={setIsRescheduleOpen}>
         <DialogContent className="sm:max-w-3xl bg-[#F5F2F0] border-none shadow-2xl">
           <DialogHeader className="mb-2">
@@ -4145,7 +4139,6 @@ export function AdminBookingsTab({
         </DialogContent>
       </Dialog>
 
-      {/* MODAL 3: NOVA RESERVA MANUAL */}
       <Dialog open={isNewBookingOpen} onOpenChange={setIsNewBookingOpen}>
         <DialogContent className="sm:max-w-3xl bg-[#F5F2F0] border-none shadow-2xl">
           <DialogHeader className="mb-2">

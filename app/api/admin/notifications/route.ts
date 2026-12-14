@@ -71,6 +71,7 @@ export async function GET() {
           .select(
             "id, user_id, room_id, start_time, end_time, status, total_cost, agreed_value_brl, booking_origin, created_at",
           )
+          .in("status", ["confirmed", "in_progress", "completed", "cancelled"])
           .order("created_at", { ascending: false })
           .limit(60),
         supabaseAdmin
@@ -178,6 +179,14 @@ export async function GET() {
       if (
         b.booking_origin &&
         String(b.booking_origin).startsWith("contract_")
+      ) {
+        return;
+      }
+
+      if (
+        !["confirmed", "in_progress", "completed", "cancelled"].includes(
+          b.status,
+        )
       ) {
         return;
       }

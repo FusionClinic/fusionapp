@@ -1,4 +1,3 @@
-// app/api/bookings/calculate/route.ts
 import { NextResponse } from "next/server";
 import { createClient } from "@/utils/supabase/server";
 import { createClient as createAdminClient } from "@supabase/supabase-js";
@@ -9,10 +8,6 @@ const supabaseAdmin = createAdminClient(
   { auth: { persistSession: false } },
 );
 
-/**
- * Verifica se um intervalo [slotStart, slotEnd] conflita com as regras de horário
- * de um contrato ativo/pendente da sala (suporta scheduleRules por dia, day_hours e legado).
- */
 function doesSlotConflictWithContract(
   slotStart: Date,
   slotEnd: Date,
@@ -23,8 +18,6 @@ function doesSlotConflictWithContract(
     return false;
   }
 
-  // Contratos de Coanfitrião (monthly_exclusive com allow_sublease = true)
-  // não bloqueiam a sala inteira, pois eles próprios abrem a agenda para sublocação.
   if (
     contract.contract_type === "monthly_exclusive" &&
     contract.allow_sublease === true
@@ -32,7 +25,6 @@ function doesSlotConflictWithContract(
     return false;
   }
 
-  // Formata data em YYYY-MM-DD respeitando o fuso local do slot
   const yyyy = slotStart.getFullYear();
   const mm = String(slotStart.getMonth() + 1).padStart(2, "0");
   const dd = String(slotStart.getDate()).padStart(2, "0");
@@ -48,7 +40,6 @@ function doesSlotConflictWithContract(
   if (startDateIso && slotDateIso < startDateIso) return false;
   if (endDateIso && slotDateIso > endDateIso) return false;
 
-  // Sala Fixa Exclusiva (sem sublocação) bloqueia 100% dos horários durante a vigência
   if (
     contract.contract_type === "monthly_exclusive" &&
     !contract.allow_sublease
@@ -72,7 +63,6 @@ function doesSlotConflictWithContract(
   const slotEndHour =
     rawEndHour > slotStartHour ? rawEndHour : slotStartHour + 1;
 
-  // 1. Verifica scheduleRules (múltiplas janelas independentes por dia da semana)
   if (Array.isArray(sched.scheduleRules) && sched.scheduleRules.length > 0) {
     return sched.scheduleRules.some((rule: any) => {
       if (Number(rule.dayOfWeek) !== dow) return false;
@@ -82,7 +72,6 @@ function doesSlotConflictWithContract(
     });
   }
 
-  // 2. Verifica mapa day_hours (ex: { "1": [8, 9, 10, 11], "2": [13, 14, 15, 16, 17] })
   if (sched.day_hours && typeof sched.day_hours === "object") {
     const dayHrs = sched.day_hours[String(dow)];
     if (Array.isArray(dayHrs) && dayHrs.length > 0) {
@@ -94,7 +83,6 @@ function doesSlotConflictWithContract(
     }
   }
 
-  // 3. Fallback legado: daysOfWeek + startHour / endHour
   const legacyDays = Array.isArray(sched.daysOfWeek)
     ? sched.daysOfWeek.map(Number)
     : [];
@@ -126,7 +114,7 @@ export async function GET(request: Request) {
           "id, start_time, end_time, status, created_at, asaas_payment_id, user_id, contract_id, booking_origin",
         )
         .eq("room_id", roomId)
-        .neq("status", "cancelled"),
+        .not("status", "in", "(cancelled,payment_expired,payment_failed)"),
       supabaseAdmin
         .from("room_contracts")
         .select(
@@ -196,7 +184,6 @@ export async function POST(request: Request) {
     const nowMs = Date.now();
     const excludeIds: string[] = Array.isArray(lockIds) ? lockIds : [];
 
-    // Busca contratos ativos/pendentes da sala para validar conflito direto
     const { data: activeContracts } = await supabaseAdmin
       .from("room_contracts")
       .select(
@@ -209,7 +196,6 @@ export async function POST(request: Request) {
       const slotStartObj = new Date(s.startTime);
       const slotEndObj = new Date(s.endTime);
 
-      // 1. Verifica conflito direto com Contratos Fixos da sala
       const hasContractConflict = (activeContracts || []).some((c) =>
         doesSlotConflictWithContract(slotStartObj, slotEndObj, c),
       );
@@ -224,21 +210,19 @@ export async function POST(request: Request) {
         );
       }
 
-      // 2. Verifica conflito na tabela bookings
       const { data: conflicts } = await supabaseAdmin
         .from("bookings")
         .select(
           "id, status, user_id, created_at, asaas_payment_id, contract_id, booking_origin",
         )
         .eq("room_id", roomId)
-        .neq("status", "cancelled")
+        .not("status", "in", "(cancelled,payment_expired,payment_failed)")
         .lt("start_time", s.endTime)
         .gt("end_time", s.startTime);
 
       const hasConflict = (conflicts || []).some((b) => {
         if (excludeIds.includes(b.id)) return false;
 
-        // Qualquer reserva originada de contrato fixo bloqueia permanentemente
         if (
           b.contract_id ||
           (b.booking_origin && String(b.booking_origin).startsWith("contract"))
@@ -340,10 +324,6 @@ export async function POST(request: Request) {
   }
 }
 
-/**
- * PUT: Permite ao painel de Contratos sincronizar os bloqueios na tabela `bookings`
- * usando `supabaseAdmin` (Service Role), evitando falhas de RLS ao alocar horários para especialistas.
- */
 export async function PUT(request: Request) {
   try {
     const supabase = await createClient();
@@ -385,7 +365,10 @@ export async function PUT(request: Request) {
         if (!insErr) {
           insertedCount += chunk.length;
         } else {
-          console.error("Erro ao inserir lote de reservas do contrato:", insErr);
+          console.error(
+            "Erro ao inserir lote de reservas do contrato:",
+            insErr,
+          );
         }
       }
     }

@@ -396,8 +396,12 @@ export async function GET(request: Request) {
     if (booking.status === "confirmed") {
       return NextResponse.json({ confirmed: true, status: "confirmed" });
     }
-    if (booking.status === "cancelled") {
-      return NextResponse.json({ confirmed: false, status: "cancelled" });
+    if (
+      booking.status === "cancelled" ||
+      booking.status === "payment_expired" ||
+      booking.status === "payment_failed"
+    ) {
+      return NextResponse.json({ confirmed: false, status: booking.status });
     }
 
     if (booking.asaas_payment_id) {
@@ -437,6 +441,32 @@ export async function GET(request: Request) {
           await syncCouponUsesForConfirmedBookings(confirmedIds);
           await sendBookingNotificationEmails(bookingId).catch(console.error);
           return NextResponse.json({ confirmed: true, status: "confirmed" });
+        }
+
+        if (
+          paymentData.status === "OVERDUE" ||
+          paymentData.status === "DELETED"
+        ) {
+          await supabaseAdmin
+            .from("bookings")
+            .update({ status: "payment_expired" })
+            .eq("asaas_payment_id", booking.asaas_payment_id)
+            .eq("status", "pending_payment");
+          return NextResponse.json({
+            confirmed: false,
+            status: "payment_expired",
+          });
+        }
+
+        if (paymentData.status === "REFUNDED") {
+          await supabaseAdmin
+            .from("bookings")
+            .update({ status: "cancelled" })
+            .eq("asaas_payment_id", booking.asaas_payment_id);
+          return NextResponse.json({
+            confirmed: false,
+            status: "cancelled",
+          });
         }
       }
     }
@@ -831,10 +861,7 @@ export async function POST(request: Request) {
         Array.isArray(room?.blocked_dates) &&
         room.blocked_dates.includes(brParts.dateKey)
       ) {
-        await supabaseAdmin
-          .from("bookings")
-          .update({ status: "cancelled" })
-          .in("id", targetIds);
+        await supabaseAdmin.from("bookings").delete().in("id", targetIds);
         return NextResponse.json(
           { error: "Esta data está bloqueada pela clínica." },
           { status: 409 },
@@ -846,10 +873,7 @@ export async function POST(request: Request) {
         tb.start_time,
       );
       if (holidayCheck.blocked) {
-        await supabaseAdmin
-          .from("bookings")
-          .update({ status: "cancelled" })
-          .in("id", targetIds);
+        await supabaseAdmin.from("bookings").delete().in("id", targetIds);
         return NextResponse.json(
           {
             error: `Consultório fechado no feriado nacional (${holidayCheck.holidayName}) sem plantão liberado.`,
@@ -865,7 +889,7 @@ export async function POST(request: Request) {
         .from("bookings")
         .select("id, status, user_id, created_at, asaas_payment_id")
         .eq("room_id", tb.room_id)
-        .neq("status", "cancelled")
+        .not("status", "in", "(cancelled,payment_expired,payment_failed)")
         .lt("start_time", tb.end_time)
         .gt("end_time", tb.start_time);
 
@@ -884,10 +908,7 @@ export async function POST(request: Request) {
         return false;
       });
       if (isTaken) {
-        await supabaseAdmin
-          .from("bookings")
-          .update({ status: "cancelled" })
-          .in("id", targetIds);
+        await supabaseAdmin.from("bookings").delete().in("id", targetIds);
         return NextResponse.json(
           {
             error:
@@ -1059,7 +1080,7 @@ export async function POST(request: Request) {
       if (paymentResult.status === "REJECTED") {
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "cancelled" })
+          .update({ status: "payment_failed" })
           .in("id", targetIds);
         return NextResponse.json(
           {
