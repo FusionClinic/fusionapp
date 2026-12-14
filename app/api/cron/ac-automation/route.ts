@@ -7,7 +7,20 @@ const supabaseAdmin = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
+const VALID_STATUSES = ['confirmed', 'paid', 'in_progress'];
+const IDLE_SWEEP_INTERVAL_MS = 30 * 60 * 1000;
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function getBrazilHour(date: Date): number {
+  return Number(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).format(date)
+  );
+}
 
 export async function GET(req: NextRequest) {
   const authHeader = req.headers.get('authorization');
@@ -19,14 +32,15 @@ export async function GET(req: NextRequest) {
   }
 
   const now = new Date();
-  const lookahead = new Date(now.getTime() + 5 * 60 * 1000);
   const nowIso = now.toISOString();
-  const lookaheadIso = lookahead.toISOString();
+  const onLookaheadIso = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
+  const idleLookaheadIso = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+  const recentEndCutoffIso = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
 
   const results: Array<{
-    bookingId: string;
+    bookingId?: string;
     roomId: string;
-    action: 'ON' | 'OFF' | 'SKIPPED';
+    action: 'ON' | 'OFF' | 'IDLE_OFF' | 'SKIPPED';
     detail?: string;
   }> = [];
 
@@ -37,7 +51,7 @@ export async function GET(req: NextRequest) {
       id,
       room_id,
       start_time,
-      status,
+      end_time,
       rooms!inner (
         tuya_device_id,
         tuya_remote_id,
@@ -49,9 +63,9 @@ export async function GET(req: NextRequest) {
     )
     .is('ac_turned_on_at', null)
     .is('cancelled_at', null)
-    .in('status', ['confirmed', 'paid', 'in_progress'])
-    .lte('start_time', lookaheadIso)
-    .gte('start_time', new Date(now.getTime() - 15 * 60 * 1000).toISOString());
+    .in('status', VALID_STATUSES)
+    .lte('start_time', onLookaheadIso)
+    .gt('end_time', nowIso);
 
   if (onError) {
     return NextResponse.json({ error: onError.message }, { status: 500 });
@@ -59,7 +73,12 @@ export async function GET(req: NextRequest) {
 
   for (const booking of toTurnOn ?? []) {
     const room = Array.isArray(booking.rooms) ? booking.rooms[0] : booking.rooms;
-    if (!room?.tuya_device_id || !room?.tuya_remote_id || !room.is_active || room.is_paused) {
+    if (
+      !room?.tuya_device_id ||
+      !room?.tuya_remote_id ||
+      !room.is_active ||
+      room.is_paused
+    ) {
       continue;
     }
 
@@ -102,7 +121,9 @@ export async function GET(req: NextRequest) {
     )
     .is('ac_turned_off_at', null)
     .is('cancelled_at', null)
-    .lte('end_time', nowIso);
+    .in('status', VALID_STATUSES)
+    .lte('end_time', nowIso)
+    .gte('end_time', recentEndCutoffIso);
 
   if (offError) {
     return NextResponse.json({ error: offError.message }, { status: 500 });
@@ -123,7 +144,7 @@ export async function GET(req: NextRequest) {
       .eq('room_id', booking.room_id)
       .neq('id', booking.id)
       .is('cancelled_at', null)
-      .in('status', ['confirmed', 'paid', 'in_progress'])
+      .in('status', VALID_STATUSES)
       .gte('start_time', booking.end_time)
       .lte('start_time', nextWindowLimit)
       .limit(1);
@@ -153,6 +174,11 @@ export async function GET(req: NextRequest) {
         .update({ ac_turned_off_at: nowIso })
         .eq('id', booking.id);
 
+      await supabaseAdmin
+        .from('rooms')
+        .update({ ac_last_idle_off_at: nowIso })
+        .eq('id', booking.room_id);
+
       results.push({ bookingId: booking.id, roomId: booking.room_id, action: 'OFF' });
     } catch (err) {
       results.push({
@@ -161,6 +187,62 @@ export async function GET(req: NextRequest) {
         action: 'SKIPPED',
         detail: err instanceof Error ? err.message : 'Error turning OFF',
       });
+    }
+  }
+
+  const brHour = getBrazilHour(now);
+  if (brHour >= 7 && brHour <= 22) {
+    const { data: automatedRooms, error: roomsError } = await supabaseAdmin
+      .from('rooms')
+      .select('id, tuya_device_id, tuya_remote_id, ac_last_idle_off_at')
+      .eq('is_active', true)
+      .or('is_paused.is.null,is_paused.eq.false')
+      .not('tuya_device_id', 'is', null)
+      .not('tuya_remote_id', 'is', null);
+
+    if (roomsError) {
+      return NextResponse.json({ error: roomsError.message }, { status: 500 });
+    }
+
+    for (const room of automatedRooms ?? []) {
+      const lastIdleOff = room.ac_last_idle_off_at
+        ? new Date(room.ac_last_idle_off_at).getTime()
+        : 0;
+
+      if (now.getTime() - lastIdleOff < IDLE_SWEEP_INTERVAL_MS) {
+        continue;
+      }
+
+      const { data: activeOrUpcoming } = await supabaseAdmin
+        .from('bookings')
+        .select('id')
+        .eq('room_id', room.id)
+        .is('cancelled_at', null)
+        .in('status', VALID_STATUSES)
+        .lte('start_time', idleLookaheadIso)
+        .gt('end_time', nowIso)
+        .limit(1);
+
+      if (activeOrUpcoming && activeOrUpcoming.length > 0) {
+        continue;
+      }
+
+      try {
+        await sendAcCommand(room.tuya_device_id!, room.tuya_remote_id!, 'OFF');
+
+        await supabaseAdmin
+          .from('rooms')
+          .update({ ac_last_idle_off_at: nowIso })
+          .eq('id', room.id);
+
+        results.push({ roomId: room.id, action: 'IDLE_OFF' });
+      } catch (err) {
+        results.push({
+          roomId: room.id,
+          action: 'SKIPPED',
+          detail: err instanceof Error ? err.message : 'Error in idle sweep',
+        });
+      }
     }
   }
 
