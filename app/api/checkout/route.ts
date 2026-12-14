@@ -435,7 +435,14 @@ export async function GET(request: Request) {
 
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "confirmed" })
+            .update({
+              status: "confirmed",
+              cancelled_at: null,
+              cancelled_by: null,
+              cancelled_by_role: null,
+              cancellation_origin: null,
+              cancellation_reason: null,
+            })
             .in("id", confirmedIds);
 
           await syncCouponUsesForConfirmedBookings(confirmedIds);
@@ -447,9 +454,24 @@ export async function GET(request: Request) {
           paymentData.status === "OVERDUE" ||
           paymentData.status === "DELETED"
         ) {
+          const origin =
+            paymentData.status === "OVERDUE"
+              ? "asaas_polling_overdue"
+              : "asaas_polling_deleted";
+          const reason =
+            paymentData.status === "OVERDUE"
+              ? "Cobrança vencida sem pagamento no Asaas"
+              : "Cobrança removida no Asaas antes do pagamento";
+
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "payment_expired" })
+            .update({
+              status: "payment_expired",
+              cancelled_at: new Date().toISOString(),
+              cancelled_by_role: "system",
+              cancellation_origin: origin,
+              cancellation_reason: reason,
+            })
             .eq("asaas_payment_id", booking.asaas_payment_id)
             .eq("status", "pending_payment");
           return NextResponse.json({
@@ -461,7 +483,13 @@ export async function GET(request: Request) {
         if (paymentData.status === "REFUNDED") {
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "cancelled" })
+            .update({
+              status: "cancelled",
+              cancelled_at: new Date().toISOString(),
+              cancelled_by_role: "system",
+              cancellation_origin: "asaas_refund",
+              cancellation_reason: "Pagamento estornado no Asaas",
+            })
             .eq("asaas_payment_id", booking.asaas_payment_id);
           return NextResponse.json({
             confirmed: false,
@@ -1080,7 +1108,13 @@ export async function POST(request: Request) {
       if (paymentResult.status === "REJECTED") {
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "payment_failed" })
+          .update({
+            status: "payment_failed",
+            cancelled_at: new Date().toISOString(),
+            cancelled_by_role: "system",
+            cancellation_origin: "asaas_card_rejected",
+            cancellation_reason: "Cartão de crédito recusado pelo banco emissor",
+          })
           .in("id", targetIds);
         return NextResponse.json(
           {
@@ -1106,7 +1140,14 @@ export async function POST(request: Request) {
       ) {
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "confirmed" })
+          .update({
+            status: "confirmed",
+            cancelled_at: null,
+            cancelled_by: null,
+            cancelled_by_role: null,
+            cancellation_origin: null,
+            cancellation_reason: null,
+          })
           .in("id", targetIds);
 
         await syncCouponUsesForConfirmedBookings(targetIds);

@@ -229,7 +229,14 @@ export async function GET(request: Request) {
         ) {
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "confirmed" })
+            .update({
+              status: "confirmed",
+              cancelled_at: null,
+              cancelled_by: null,
+              cancelled_by_role: null,
+              cancellation_origin: null,
+              cancellation_reason: null,
+            })
             .eq("id", booking.id);
 
           sendBookingNotificationEmails(booking.id).catch(console.error);
@@ -242,7 +249,14 @@ export async function GET(request: Request) {
         ) {
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "payment_expired" })
+            .update({
+              status: "payment_expired",
+              cancelled_at: new Date().toISOString(),
+              cancelled_by_role: "system",
+              cancellation_origin: "totem_polling_overdue",
+              cancellation_reason:
+                "Cobrança PIX do Totem venceu ou foi removida no Asaas",
+            })
             .eq("id", booking.id)
             .eq("status", "pending_payment");
           return NextResponse.json({
@@ -463,7 +477,14 @@ export async function POST(request: Request) {
           }
           await supabaseAdmin
             .from("bookings")
-            .update({ status: "payment_expired" })
+            .update({
+              status: "payment_expired",
+              cancelled_at: new Date().toISOString(),
+              cancelled_by_role: "system",
+              cancellation_origin: "totem_pix_replaced",
+              cancellation_reason:
+                "Novo PIX gerado no Totem substituindo tentativa anterior",
+            })
             .eq("id", c.id)
             .eq("status", "pending_payment");
           continue;
@@ -582,7 +603,15 @@ export async function POST(request: Request) {
     if (!createPaymentRes.ok) {
       await supabaseAdmin
         .from("bookings")
-        .update({ status: "payment_failed" })
+        .update({
+          status: "payment_failed",
+          cancelled_at: new Date().toISOString(),
+          cancelled_by_role: "system",
+          cancellation_origin: "totem_pix_error",
+          cancellation_reason:
+            paymentResult.errors?.[0]?.description ||
+            "Erro ao gerar cobrança PIX no Asaas pelo Totem",
+        })
         .eq("id", newBooking.id);
       throw new Error(
         paymentResult.errors?.[0]?.description ||
@@ -608,7 +637,13 @@ export async function POST(request: Request) {
     if (!pixRes.ok || !pixData.encodedImage) {
       await supabaseAdmin
         .from("bookings")
-        .update({ status: "payment_failed" })
+        .update({
+          status: "payment_failed",
+          cancelled_at: new Date().toISOString(),
+          cancelled_by_role: "system",
+          cancellation_origin: "totem_pix_error",
+          cancellation_reason: "Erro ao obter QR Code PIX do Asaas pelo Totem",
+        })
         .eq("id", newBooking.id);
       throw new Error("Erro ao obter QR Code PIX do Asaas.");
     }
@@ -682,7 +717,14 @@ export async function DELETE(request: Request) {
 
     await supabaseAdmin
       .from("bookings")
-      .update({ status: "payment_expired" })
+      .update({
+        status: "payment_expired",
+        cancelled_at: new Date().toISOString(),
+        cancelled_by_role: "system",
+        cancellation_origin: "totem_pix_expired",
+        cancellation_reason:
+          "PIX do Totem expirou (5 min) ou usuário fechou sem pagar",
+      })
       .eq("id", booking.id)
       .eq("status", "pending_payment");
 

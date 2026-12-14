@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { createClient } from "@/utils/supabase/client";
 import {
   sendBookingNotificationEmails,
@@ -47,6 +47,9 @@ import {
   Info,
   Pencil,
   Save,
+  LogIn,
+  LogOut,
+  Activity,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -133,6 +136,14 @@ interface BookingInfo {
   created_at: string;
   start_time: string;
   end_time: string;
+  checkin_time: string | null;
+  checkout_time: string | null;
+  cancelled_at: string | null;
+  cancelled_by: string | null;
+  cancelled_by_name: string | null;
+  cancelled_by_role: string | null;
+  cancellation_origin: string | null;
+  cancellation_reason: string | null;
   status: string;
   subgroup: BookingSubgroup;
   total_cost: number;
@@ -207,6 +218,77 @@ function normalizeHourSlotFormat(rawSlot: string): string {
   if (isNaN(startHour)) return "";
   const endHour = startHour + 1;
   return `${startHour.toString().padStart(2, "0")}h-${endHour.toString().padStart(2, "0")}h`;
+}
+
+function formatSafeDateTime(
+  iso?: string | null,
+  pattern = "dd/MM/yyyy 'às' HH:mm",
+): string {
+  if (!iso) return "—";
+  try {
+    return format(parseISO(iso), pattern, { locale: ptBR });
+  } catch {
+    return "—";
+  }
+}
+
+function formatCancellationActor(
+  role?: string | null,
+  name?: string | null,
+): string {
+  const cleanName = name?.trim() || "";
+  if (role === "admin") {
+    return cleanName ? `Admin (${cleanName})` : "Admin";
+  }
+  if (role === "specialist") {
+    return cleanName ? `Profissional (${cleanName})` : "Próprio usuário";
+  }
+  if (role === "host") {
+    return cleanName ? `Anfitrião (${cleanName})` : "Anfitrião";
+  }
+  if (role === "system") {
+    return "Sistema (Automático)";
+  }
+  return cleanName || "Não registrado";
+}
+
+function formatCancellationOrigin(origin?: string | null): string {
+  switch (origin) {
+    case "admin_panel":
+      return "Painel Admin";
+    case "specialist_app":
+      return "App do Profissional";
+    case "host_panel":
+      return "Painel do Anfitrião";
+    case "asaas_overdue":
+    case "asaas_polling_overdue":
+      return "Asaas (Cobrança vencida)";
+    case "asaas_deleted":
+    case "asaas_polling_deleted":
+      return "Asaas (Cobrança removida)";
+    case "asaas_refund":
+      return "Asaas (Estorno)";
+    case "asaas_card_rejected":
+      return "Asaas (Cartão recusado)";
+    case "auto_pix_30m_expired":
+      return "Expiração automática PIX (30 min)";
+    case "auto_lock_6m_expired":
+      return "Pré-reserva expirada (6 min)";
+    case "auto_lock_replaced":
+      return "Pré-reserva substituída";
+    case "totem_pix_expired":
+      return "Totem (PIX expirado 5 min)";
+    case "totem_pix_replaced":
+      return "Totem (PIX substituído)";
+    case "totem_pix_error":
+      return "Totem (Falha ao gerar PIX)";
+    case "totem_polling_overdue":
+      return "Totem (Cobrança vencida)";
+    case "system_auto_unknown":
+      return "Sistema automático";
+    default:
+      return origin || "Não informada";
+  }
 }
 
 const cleanPhoneForWa = (raw?: string | null) => {
@@ -338,9 +420,34 @@ export function AdminBookingsTab({
   const [newBookingAgreedBrl, setNewBookingAgreedBrl] = useState<string>("");
   const [newBookingNotes, setNewBookingNotes] = useState<string>("");
 
+  const fetchBookingsRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
     fetchBookings();
   }, [startDate, endDate]);
+
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const channel = supabase
+      .channel("admin_bookings_live_sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "bookings" },
+        () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            fetchBookingsRef.current();
+          }, 500);
+        },
+      )
+      .subscribe();
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      supabase.removeChannel(channel);
+    };
+  }, [supabase]);
 
   useEffect(() => {
     if (isRescheduleOpen && selectedRescheduleRoomId && rescheduleDate) {
@@ -409,6 +516,7 @@ export function AdminBookingsTab({
         ...new Set(
           [
             ...rawBookings.map((b: any) => b.user_id),
+            ...rawBookings.map((b: any) => b.cancelled_by),
             ...allWalletData.map((w: any) => w.user_id),
             ...allSubsData.map((s: any) => s.user_id),
           ].filter(Boolean),
@@ -562,7 +670,21 @@ export function AdminBookingsTab({
         const clinicName = hostId ? hostsMap.get(hostId) : "Fusion Clinic";
         const roomTier = normalizeTier(room?.tier);
         const specialistProfile = richProfilesMap.get(b.user_id);
+        const cancellerProfile = b.cancelled_by
+          ? richProfilesMap.get(b.cancelled_by)
+          : null;
         const slotUnits = calculateSlotUnits(b.start_time, b.end_time);
+
+        const auditFields = {
+          checkin_time: b.checkin_time || null,
+          checkout_time: b.checkout_time || null,
+          cancelled_at: b.cancelled_at || null,
+          cancelled_by: b.cancelled_by || null,
+          cancelled_by_name: cancellerProfile?.full_name || null,
+          cancelled_by_role: b.cancelled_by_role || null,
+          cancellation_origin: b.cancellation_origin || null,
+          cancellation_reason: b.cancellation_reason || null,
+        };
 
         const hasCustomAgreedValue =
           b.agreed_value_brl !== null &&
@@ -639,6 +761,7 @@ export function AdminBookingsTab({
             created_at: b.created_at,
             start_time: b.start_time,
             end_time: b.end_time,
+            ...auditFields,
             status: b.status,
             subgroup: "contract",
             total_cost: slotUnits,
@@ -815,6 +938,7 @@ export function AdminBookingsTab({
             created_at: b.created_at,
             start_time: b.start_time,
             end_time: b.end_time,
+            ...auditFields,
             status: b.status,
             subgroup: "package",
             total_cost: rawTotalCost,
@@ -906,6 +1030,7 @@ export function AdminBookingsTab({
           created_at: b.created_at,
           start_time: b.start_time,
           end_time: b.end_time,
+          ...auditFields,
           status: b.status,
           subgroup: "avulso",
           total_cost: rawTotalCost,
@@ -948,6 +1073,13 @@ export function AdminBookingsTab({
 
       setBookings(formattedBookings);
 
+      if (selectedBooking) {
+        const refreshed = formattedBookings.find(
+          (item) => item.id === selectedBooking.id,
+        );
+        if (refreshed) setSelectedBooking(refreshed);
+      }
+
       const breakageReport = computeSubscribersBreakageReport({
         allWalletTransactions: allWalletData,
         allSubscriptions: allSubsData,
@@ -970,6 +1102,8 @@ export function AdminBookingsTab({
       setLoading(false);
     }
   };
+
+  fetchBookingsRef.current = fetchBookings;
 
   const handleOpenEditBookingMeta = (booking: BookingInfo) => {
     setEditingMetaBooking(booking);
@@ -1109,6 +1243,11 @@ export function AdminBookingsTab({
       },
     };
   }, [bookings]);
+
+  const inProgressCount = useMemo(
+    () => bookings.filter((b) => b.status === "in_progress").length,
+    [bookings],
+  );
 
   const handleOpenSpecialistProfile = async (userId: string) => {
     if (!userId) return;
@@ -1657,6 +1796,10 @@ export function AdminBookingsTab({
     )
       return;
 
+    const {
+      data: { user: adminUser },
+    } = await supabase.auth.getUser();
+
     if (selectedBooking.is_contract) {
       if (
         !confirm(
@@ -1669,7 +1812,15 @@ export function AdminBookingsTab({
       try {
         const { error } = await supabase
           .from("bookings")
-          .update({ status: "cancelled" })
+          .update({
+            status: "cancelled",
+            cancelled_at: new Date().toISOString(),
+            cancelled_by: adminUser?.id || null,
+            cancelled_by_role: "admin",
+            cancellation_origin: "admin_panel",
+            cancellation_reason:
+              "Data contratual cancelada manualmente pelo Admin",
+          })
           .eq("id", selectedBooking.id);
         if (error) throw error;
 
@@ -1724,7 +1875,16 @@ export function AdminBookingsTab({
 
       const { error: updateError } = await supabase
         .from("bookings")
-        .update({ status: "cancelled" })
+        .update({
+          status: "cancelled",
+          cancelled_at: new Date().toISOString(),
+          cancelled_by: adminUser?.id || null,
+          cancelled_by_role: "admin",
+          cancellation_origin: "admin_panel",
+          cancellation_reason: shouldRefundCredits
+            ? "Cancelamento manual pelo Admin com estorno de créditos"
+            : "Cancelamento manual pelo Admin sem estorno de créditos",
+        })
         .eq("id", selectedBooking.id);
 
       if (updateError) throw updateError;
@@ -1882,7 +2042,10 @@ export function AdminBookingsTab({
       b.specialist_name.toLowerCase().includes(search.toLowerCase()) ||
       b.clinic_name.toLowerCase().includes(search.toLowerCase()) ||
       b.room_name.toLowerCase().includes(search.toLowerCase()) ||
-      (b.notes || "").toLowerCase().includes(search.toLowerCase());
+      (b.notes || "").toLowerCase().includes(search.toLowerCase()) ||
+      (b.cancellation_reason || "")
+        .toLowerCase()
+        .includes(search.toLowerCase());
 
     return matchStatus && matchOrigin && matchPkgSub && matchSearch;
   });
@@ -1958,7 +2121,7 @@ export function AdminBookingsTab({
     if (filteredBookings.length === 0)
       return toast({ title: "Sem dados para exportar." });
     let csv =
-      "ID da Reserva;Subgrupo;Clínica;Sala;Tier Sala;Tier Crédito;Origem / Modalidade;Data Agendada;Especialista;Entrada;Saída;Status;Valor Bruto (R$);Taxa Gateway 4% (R$);Base Pós-Gateway (R$);Observações\n";
+      "ID da Reserva;Subgrupo;Clínica;Sala;Tier Sala;Tier Crédito;Origem / Modalidade;Reservada Em;Especialista;Entrada;Saída;Check-in;Check-out;Status;Cancelada/Expirada Em;Responsável Cancelamento;Origem Cancelamento;Motivo Cancelamento;Valor Bruto (R$);Taxa Gateway 4% (R$);Base Pós-Gateway (R$);Observações\n";
     filteredBookings.forEach((b) => {
       const subgrupoLabel =
         b.subgroup === "avulso"
@@ -1969,10 +2132,26 @@ export function AdminBookingsTab({
       const valorBruto = b.gross_value_brl.toFixed(2).replace(".", ",");
       const gwFee = b.gateway_fee_brl.toFixed(2).replace(".", ",");
       const netGw = b.net_after_gateway_brl.toFixed(2).replace(".", ",");
-      const agendada = format(parseISO(b.created_at), "dd/MM/yyyy HH:mm");
-      const entrada = format(parseISO(b.start_time), "dd/MM/yyyy HH:mm");
-      const saida = format(parseISO(b.end_time), "dd/MM/yyyy HH:mm");
-      csv += `${b.id};"${subgrupoLabel}";"${b.clinic_name}";"${b.room_name}";"${formatTierLabel(b.room_tier)}";"${formatTierLabel(b.credit_tier_normalized)}";"${b.pricing_label}";${agendada};"${b.specialist_name}";${entrada};${saida};${b.status};${valorBruto};${gwFee};${netGw};"${(b.notes || "").replace(/"/g, '""')}"\n`;
+      const agendada = formatSafeDateTime(b.created_at, "dd/MM/yyyy HH:mm");
+      const entrada = formatSafeDateTime(b.start_time, "dd/MM/yyyy HH:mm");
+      const saida = formatSafeDateTime(b.end_time, "dd/MM/yyyy HH:mm");
+      const checkin = b.checkin_time
+        ? formatSafeDateTime(b.checkin_time, "dd/MM/yyyy HH:mm")
+        : "";
+      const checkout = b.checkout_time
+        ? formatSafeDateTime(b.checkout_time, "dd/MM/yyyy HH:mm")
+        : "";
+      const cancEm = b.cancelled_at
+        ? formatSafeDateTime(b.cancelled_at, "dd/MM/yyyy HH:mm")
+        : "";
+      const cancPor = b.cancelled_by_role
+        ? formatCancellationActor(b.cancelled_by_role, b.cancelled_by_name)
+        : "";
+      const cancOrigem = b.cancellation_origin
+        ? formatCancellationOrigin(b.cancellation_origin)
+        : "";
+      const cancMotivo = (b.cancellation_reason || "").replace(/"/g, '""');
+      csv += `${b.id};"${subgrupoLabel}";"${b.clinic_name}";"${b.room_name}";"${formatTierLabel(b.room_tier)}";"${formatTierLabel(b.credit_tier_normalized)}";"${b.pricing_label}";${agendada};"${b.specialist_name}";${entrada};${saida};${checkin};${checkout};${b.status};${cancEm};"${cancPor}";"${cancOrigem}";"${cancMotivo}";${valorBruto};${gwFee};${netGw};"${(b.notes || "").replace(/"/g, '""')}"\n`;
     });
     downloadCSV(csv, `Fusion_Agendamentos_${startDate}_a_${endDate}.csv`);
   };
@@ -2022,7 +2201,8 @@ export function AdminBookingsTab({
         );
       case "in_progress":
         return (
-          <Badge className="bg-blue-50 text-blue-700 border-0 font-semibold">
+          <Badge className="bg-blue-600 text-white border-0 font-bold inline-flex items-center gap-1.5 shadow-xs">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
             Em andamento
           </Badge>
         );
@@ -2188,12 +2368,31 @@ export function AdminBookingsTab({
             Agendamentos, Pacotes & Contratos
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Gestão operacional com taxa de gateway (4%) deduzida antes do split
-            (80% Anfitrião / 20% Fusion), edição de valores e observações.
+            Gestão operacional com rastreio completo de criação, check-in ao
+            vivo, cancelamentos e split pós-gateway (4%).
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {inProgressCount > 0 && activeDashboardView === "bookings" && (
+            <button
+              type="button"
+              onClick={() =>
+                setStatusFilter(
+                  statusFilter === "in_progress" ? "all" : "in_progress",
+                )
+              }
+              className={`px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 border transition-all cursor-pointer ${
+                statusFilter === "in_progress"
+                  ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                  : "bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100"
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 animate-pulse" />
+              {inProgressCount} em andamento agora
+            </button>
+          )}
+
           <div className="bg-slate-100 p-1 rounded-xl flex items-center border border-slate-200">
             <button
               type="button"
@@ -2627,7 +2826,7 @@ export function AdminBookingsTab({
                 >
                   <option value="all">Todos os status</option>
                   <option value="confirmed">Confirmados</option>
-                  <option value="in_progress">Em andamento</option>
+                  <option value="in_progress">Em andamento (Check-in)</option>
                   <option value="completed">Concluídos</option>
                   <option value="pending_payment">Pagamento pendente</option>
                   <option value="payment_expired">
@@ -3066,8 +3265,10 @@ export function AdminBookingsTab({
                   <th className="px-6 py-3.5">Clínica & Sala</th>
                   <th className="px-6 py-3.5">Canal / Modalidade</th>
                   <th className="px-6 py-3.5">Especialista & Observações</th>
-                  <th className="px-6 py-3.5">Entrada / Saída</th>
-                  <th className="px-6 py-3.5 text-center">Status</th>
+                  <th className="px-6 py-3.5">Agenda & Criação</th>
+                  <th className="px-6 py-3.5 text-center">
+                    Status & Auditoria
+                  </th>
                   <th className="px-6 py-3.5 text-right">
                     Valor Bruto, Gateway (4%) & Split
                   </th>
@@ -3092,11 +3293,18 @@ export function AdminBookingsTab({
                     const hasEditedPrice =
                       booking.agreed_value_brl !== null &&
                       booking.agreed_value_brl !== undefined;
+                    const isInactive = INACTIVE_BOOKING_STATUSES.includes(
+                      booking.status,
+                    );
 
                     return (
                       <tr
                         key={booking.id}
-                        className="hover:bg-slate-50/80 transition-colors group"
+                        className={`hover:bg-slate-50/80 transition-colors group ${
+                          booking.status === "in_progress"
+                            ? "bg-blue-50/40"
+                            : ""
+                        }`}
                       >
                         <td className="px-6 py-3.5">
                           <p className="font-bold text-slate-900">
@@ -3177,16 +3385,88 @@ export function AdminBookingsTab({
 
                         <td className="px-6 py-3.5">
                           <p className="font-semibold text-slate-800">
-                            {format(parseISO(booking.start_time), "dd/MM/yyyy")}
-                          </p>
-                          <p className="text-[11px] text-slate-500 mt-0.5">
-                            {format(parseISO(booking.start_time), "HH:mm")} às{" "}
+                            {format(parseISO(booking.start_time), "dd/MM/yyyy")}{" "}
+                            • {format(parseISO(booking.start_time), "HH:mm")} às{" "}
                             {format(parseISO(booking.end_time), "HH:mm")}
                           </p>
+                          <p className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1">
+                            <Clock className="w-3 h-3 text-slate-400" />
+                            Reservada em{" "}
+                            {formatSafeDateTime(
+                              booking.created_at,
+                              "dd/MM/yy 'às' HH:mm",
+                            )}
+                          </p>
+                          {(booking.checkin_time || booking.checkout_time) && (
+                            <p className="text-[10px] font-semibold text-blue-700 mt-0.5 flex items-center gap-2">
+                              {booking.checkin_time && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <LogIn className="w-3 h-3" />
+                                  In:{" "}
+                                  {formatSafeDateTime(
+                                    booking.checkin_time,
+                                    "HH:mm",
+                                  )}
+                                </span>
+                              )}
+                              {booking.checkout_time && (
+                                <span className="inline-flex items-center gap-0.5 text-emerald-700">
+                                  <LogOut className="w-3 h-3" />
+                                  Out:{" "}
+                                  {formatSafeDateTime(
+                                    booking.checkout_time,
+                                    "HH:mm",
+                                  )}
+                                </span>
+                              )}
+                            </p>
+                          )}
                         </td>
 
                         <td className="px-6 py-3.5 text-center">
-                          {getStatusBadge(booking.status)}
+                          <div className="flex flex-col items-center gap-1">
+                            {getStatusBadge(booking.status)}
+
+                            {booking.status === "in_progress" &&
+                              booking.checkin_time && (
+                                <span className="text-[10px] font-semibold text-blue-700">
+                                  Check-in às{" "}
+                                  {formatSafeDateTime(
+                                    booking.checkin_time,
+                                    "HH:mm",
+                                  )}
+                                </span>
+                              )}
+
+                            {isInactive &&
+                              (booking.cancelled_at ||
+                                booking.cancelled_by_role ||
+                                booking.cancellation_origin) && (
+                                <div className="text-[10px] text-slate-500 leading-tight text-center max-w-[210px] whitespace-normal">
+                                  <span className="font-semibold text-slate-700 block">
+                                    {formatCancellationActor(
+                                      booking.cancelled_by_role,
+                                      booking.cancelled_by_name,
+                                    )}
+                                  </span>
+                                  {booking.cancelled_at && (
+                                    <span className="block text-slate-400">
+                                      {formatSafeDateTime(
+                                        booking.cancelled_at,
+                                        "dd/MM/yy 'às' HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                  {booking.cancellation_origin && (
+                                    <span className="block text-[9px] text-slate-500 mt-0.5">
+                                      {formatCancellationOrigin(
+                                        booking.cancellation_origin,
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                          </div>
                         </td>
 
                         <td className="px-6 py-3.5 text-right">
@@ -3706,13 +3986,13 @@ export function AdminBookingsTab({
               Detalhes da Reserva
             </SheetTitle>
             <SheetDescription>
-              Informações operacionais, taxa de gateway (4%) e divisão de
-              repasses.
+              Linha do tempo completa, taxa de gateway (4%) e auditoria de
+              status.
             </SheetDescription>
           </SheetHeader>
 
           {selectedBooking && (
-            <div className="mt-6 space-y-6">
+            <div className="mt-6 space-y-5">
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 flex items-center justify-between">
                 <div>
                   <p className="text-[11px] font-medium text-slate-400">
@@ -3739,6 +4019,107 @@ export function AdminBookingsTab({
                   </Button>
                 </div>
               </div>
+
+              <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-2.5 text-xs tabular-nums">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Linha do Tempo da Reserva
+                </p>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Reserva feita em:</span>
+                  <span className="font-bold text-slate-900 text-right">
+                    {formatSafeDateTime(
+                      selectedBooking.created_at,
+                      "dd/MM/yyyy 'às' HH:mm:ss",
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Horário agendado:</span>
+                  <span className="font-semibold text-slate-900 text-right">
+                    {formatSafeDateTime(
+                      selectedBooking.start_time,
+                      "dd/MM/yyyy",
+                    )}{" "}
+                    • {formatSafeDateTime(selectedBooking.start_time, "HH:mm")}{" "}
+                    às {formatSafeDateTime(selectedBooking.end_time, "HH:mm")}
+                  </span>
+                </div>
+                {selectedBooking.checkin_time && (
+                  <div className="flex justify-between gap-2 text-blue-700">
+                    <span className="font-medium flex items-center gap-1">
+                      <LogIn className="w-3.5 h-3.5" /> Check-in realizado:
+                    </span>
+                    <span className="font-bold">
+                      {formatSafeDateTime(
+                        selectedBooking.checkin_time,
+                        "dd/MM/yyyy 'às' HH:mm:ss",
+                      )}
+                    </span>
+                  </div>
+                )}
+                {selectedBooking.checkout_time && (
+                  <div className="flex justify-between gap-2 text-emerald-700">
+                    <span className="font-medium flex items-center gap-1">
+                      <LogOut className="w-3.5 h-3.5" /> Check-out realizado:
+                    </span>
+                    <span className="font-bold">
+                      {formatSafeDateTime(
+                        selectedBooking.checkout_time,
+                        "dd/MM/yyyy 'às' HH:mm:ss",
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {(INACTIVE_BOOKING_STATUSES.includes(selectedBooking.status) ||
+                selectedBooking.cancelled_at) && (
+                <div className="p-4 rounded-xl bg-red-50/70 border border-red-200 space-y-2 text-xs tabular-nums">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-red-700 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Auditoria de{" "}
+                    {selectedBooking.status === "cancelled"
+                      ? "Cancelamento"
+                      : "Não Efetivação"}
+                  </p>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-red-900/70">Data e hora exata:</span>
+                    <span className="font-bold text-red-950 text-right">
+                      {formatSafeDateTime(
+                        selectedBooking.cancelled_at,
+                        "dd/MM/yyyy 'às' HH:mm:ss",
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-red-900/70">Quem realizou:</span>
+                    <span className="font-bold text-red-950 text-right">
+                      {formatCancellationActor(
+                        selectedBooking.cancelled_by_role,
+                        selectedBooking.cancelled_by_name,
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-red-900/70">Origem:</span>
+                    <span className="font-semibold text-red-950 text-right">
+                      {formatCancellationOrigin(
+                        selectedBooking.cancellation_origin,
+                      )}
+                    </span>
+                  </div>
+                  {selectedBooking.cancellation_reason && (
+                    <div className="pt-2 border-t border-red-200/80">
+                      <span className="text-[10px] font-bold uppercase text-red-700 block mb-0.5">
+                        Motivo registrado
+                      </span>
+                      <p className="text-red-950 font-medium leading-relaxed">
+                        {selectedBooking.cancellation_reason}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selectedBooking.notes && (
                 <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-950 space-y-1">
@@ -3901,14 +4282,6 @@ export function AdminBookingsTab({
                       <ExternalLink className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                </div>
-                <div>
-                  <Label className="text-slate-400">Período Reservado</Label>
-                  <p className="font-semibold text-slate-900 mt-0.5">
-                    {format(parseISO(selectedBooking.start_time), "dd/MM/yyyy")}{" "}
-                    das {format(parseISO(selectedBooking.start_time), "HH:mm")}{" "}
-                    às {format(parseISO(selectedBooking.end_time), "HH:mm")}
-                  </p>
                 </div>
               </div>
 

@@ -529,6 +529,11 @@ export async function POST(request: Request) {
           .update({
             status: "confirmed",
             asaas_payment_id: paymentId,
+            cancelled_at: null,
+            cancelled_by: null,
+            cancelled_by_role: null,
+            cancellation_origin: null,
+            cancellation_reason: null,
           })
           .eq("id", bookingId)
           .select("id, user_id, room_id, start_time, end_time, status")
@@ -555,7 +560,14 @@ export async function POST(request: Request) {
 
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "confirmed" })
+          .update({
+            status: "confirmed",
+            cancelled_at: null,
+            cancelled_by: null,
+            cancelled_by_role: null,
+            cancellation_origin: null,
+            cancellation_reason: null,
+          })
           .in("id", allConfirmedIds);
 
         await syncCouponUsesForConfirmedBookings(allConfirmedIds);
@@ -618,9 +630,22 @@ export async function POST(request: Request) {
 
     if (event === "PAYMENT_OVERDUE" || event === "PAYMENT_DELETED") {
       if (!isSubscriptionPayment) {
+        const origin =
+          event === "PAYMENT_OVERDUE" ? "asaas_overdue" : "asaas_deleted";
+        const reason =
+          event === "PAYMENT_OVERDUE"
+            ? "Cobrança vencida sem pagamento no Asaas (PAYMENT_OVERDUE)"
+            : "Cobrança removida no Asaas antes do pagamento (PAYMENT_DELETED)";
+
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "payment_expired" })
+          .update({
+            status: "payment_expired",
+            cancelled_at: new Date().toISOString(),
+            cancelled_by_role: "system",
+            cancellation_origin: origin,
+            cancellation_reason: reason,
+          })
           .eq("asaas_payment_id", paymentId)
           .eq("status", "pending_payment");
         console.log(
@@ -633,7 +658,14 @@ export async function POST(request: Request) {
       if (!isSubscriptionPayment) {
         await supabaseAdmin
           .from("bookings")
-          .update({ status: "cancelled" })
+          .update({
+            status: "cancelled",
+            cancelled_at: new Date().toISOString(),
+            cancelled_by_role: "system",
+            cancellation_origin: "asaas_refund",
+            cancellation_reason:
+              "Pagamento estornado no Asaas (PAYMENT_REFUNDED)",
+          })
           .eq("asaas_payment_id", paymentId);
         console.log(
           `[Asaas Webhook] Pagamento de reserva ${paymentId} estornado. Marcado como cancelled.`,
