@@ -254,11 +254,14 @@ export async function POST(request: Request) {
 
     if (event === "PAYMENT_RECEIVED" || event === "PAYMENT_CONFIRMED") {
       if (isSubscriptionPayment) {
+        const idempotencyKey = `asaas_pay_${paymentId}`;
         const idempotencyTag = `[Asaas:${paymentId}]`;
         const { data: existingTx } = await supabaseAdmin
           .from("wallet_transactions")
           .select("id")
-          .ilike("description", `%${idempotencyTag}%`)
+          .or(
+            `idempotency_key.eq.${idempotencyKey},description.ilike.%${idempotencyTag}%`,
+          )
           .limit(1);
 
         if (existingTx && existingTx.length > 0) {
@@ -391,6 +394,37 @@ export async function POST(request: Request) {
             ? "[Via:PIX]"
             : "[Via:CARTAO]";
 
+        const expiresAt = new Date(
+          Date.now() + 30 * 24 * 60 * 60 * 1000,
+        ).toISOString();
+        const { error: walletErr } = await supabaseAdmin
+          .from("wallet_transactions")
+          .insert({
+            user_id: userId,
+            amount: hours,
+            type: "package_purchase",
+            tier,
+            description: `Assinatura Fusion Pass (${tier.toUpperCase()}) - +${hours}h ${viaTag} ${paidTag} ${rateTag} ${idempotencyTag}`,
+            expires_at: expiresAt,
+            idempotency_key: idempotencyKey,
+          });
+        if (walletErr) {
+          if (walletErr.code === "23505") {
+            console.log(
+              `[Asaas Webhook] Fatura de assinatura ${paymentId} já creditada (idempotency_key). Ignorando duplicidade.`,
+            );
+            return NextResponse.json({
+              success: true,
+              status: "already_credited",
+            });
+          }
+          console.error(
+            "[Asaas Webhook] Erro ao inserir créditos da assinatura:",
+            walletErr,
+          );
+          throw walletErr;
+        }
+
         const resolvedAsaasSubId = String(payment.subscription || paymentId);
         const resolvedNextDueDate =
           nextDueDateFromAsaas || getNextMonthDateIso();
@@ -399,7 +433,8 @@ export async function POST(request: Request) {
           .from("subscriptions")
           .update({ status: "INACTIVE" })
           .eq("user_id", userId)
-          .eq("status", "ACTIVE");
+          .eq("status", "ACTIVE")
+          .neq("asaas_subscription_id", resolvedAsaasSubId);
 
         const { data: existingSub } = await supabaseAdmin
           .from("subscriptions")
@@ -435,33 +470,12 @@ export async function POST(request: Request) {
               status: "ACTIVE",
               next_due_date: resolvedNextDueDate,
             });
-          if (subInsertErr) {
+          if (subInsertErr && subInsertErr.code !== "23505") {
             console.error(
               "[Asaas Webhook] Erro ao inserir assinatura:",
               subInsertErr,
             );
           }
-        }
-
-        const expiresAt = new Date(
-          Date.now() + 30 * 24 * 60 * 60 * 1000,
-        ).toISOString();
-        const { error: walletErr } = await supabaseAdmin
-          .from("wallet_transactions")
-          .insert({
-            user_id: userId,
-            amount: hours,
-            type: "package_purchase",
-            tier,
-            description: `Assinatura Fusion Pass (${tier.toUpperCase()}) - +${hours}h ${viaTag} ${paidTag} ${rateTag} ${idempotencyTag}`,
-            expires_at: expiresAt,
-          });
-        if (walletErr) {
-          console.error(
-            "[Asaas Webhook] Erro ao inserir créditos da assinatura:",
-            walletErr,
-          );
-          throw walletErr;
         }
 
         const tierDisplay =

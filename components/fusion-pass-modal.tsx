@@ -1,4 +1,3 @@
-// components/fusion-pass-modal.tsx
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -184,13 +183,20 @@ export function FusionPassModal({
     hours: number | null;
   } | null>(null);
 
+  const isPollingRef = useRef(false);
+  const hasConfirmedRef = useRef(false);
+  const onSubscriptionSuccessRef = useRef(onSubscriptionSuccess);
+
+  useEffect(() => {
+    onSubscriptionSuccessRef.current = onSubscriptionSuccess;
+  }, [onSubscriptionSuccess]);
+
   const [subModal, setSubModal] = useState<{
     isOpen: boolean;
     pkg: PlanPackage | null;
     option: PlanOption | null;
   }>({ isOpen: false, pkg: null, option: null });
 
-  // Estados de Pagamento da Assinatura (PIX ou Cartão)
   const [paymentMethod, setPaymentMethod] = useState<"PIX" | "CREDIT_CARD">(
     "PIX",
   );
@@ -210,7 +216,6 @@ export function FusionPassModal({
   const [holderCpf, setHolderCpf] = useState("");
   const [holderCep, setHolderCep] = useState("");
 
-  // Estados do QR Code PIX da Assinatura
   const [pixQrCode, setPixQrCode] = useState<string | null>(null);
   const [pixCopyPaste, setPixCopyPaste] = useState<string | null>(null);
   const [activeSubPaymentId, setActiveSubPaymentId] = useState<string | null>(
@@ -229,17 +234,18 @@ export function FusionPassModal({
     master: null,
   });
 
-  useMobileBack(isOpen, () => onOpenChange(false), "pass-modal");
-  useMobileBack(subModal.isOpen, () => handleCloseSubModal(), "sub-modal");
-
-  const handleCloseSubModal = () => {
+  const handleCloseSubModal = useCallback(() => {
+    isPollingRef.current = false;
+    hasConfirmedRef.current = false;
     setSubModal({ isOpen: false, pkg: null, option: null });
     setPixQrCode(null);
     setPixCopyPaste(null);
     setActiveSubPaymentId(null);
-  };
+  }, []);
 
-  // Carrega CPF, CEP e Cartão Salvo do profissional logado
+  useMobileBack(isOpen, () => onOpenChange(false), "pass-modal");
+  useMobileBack(subModal.isOpen, () => handleCloseSubModal(), "sub-modal");
+
   useEffect(() => {
     async function loadUserProfileForCheckout() {
       const {
@@ -262,8 +268,8 @@ export function FusionPassModal({
         });
         setHolderCpf(prof.cpf || "");
         setHolderCep(prof.cep || "");
-        if (prof.full_name && !cardName) {
-          setCardName(prof.full_name.toUpperCase());
+        if (prof.full_name) {
+          setCardName((prev) => prev || prof.full_name.toUpperCase());
         }
         if (prof.cc_last4) {
           setUseSavedCard(true);
@@ -273,52 +279,89 @@ export function FusionPassModal({
     if (subModal.isOpen) {
       loadUserProfileForCheckout();
     }
-  }, [subModal.isOpen, supabase, cardName]);
+  }, [subModal.isOpen, supabase]);
 
-  // Polling automático quando o QR Code PIX da Assinatura está aberto na tela
+  const activePkgId = subModal.pkg?.id ?? null;
+  const activePkgTitle = subModal.pkg?.title ?? null;
+  const activeOptionHours = subModal.option?.hours ?? null;
+  const activeOptionPrice = subModal.option?.price ?? null;
+
   useEffect(() => {
-    if (!activeSubPaymentId || !subModal.pkg || !subModal.option) return;
+    if (
+      !activeSubPaymentId ||
+      !activePkgId ||
+      !activePkgTitle ||
+      activeOptionHours === null ||
+      activeOptionPrice === null
+    ) {
+      return;
+    }
 
-    const interval = setInterval(async () => {
+    hasConfirmedRef.current = false;
+    isPollingRef.current = false;
+
+    const checkPaymentStatus = async () => {
+      if (isPollingRef.current || hasConfirmedRef.current) return;
+      isPollingRef.current = true;
       try {
         const params = new URLSearchParams({
           checkoutType: "package",
           paymentId: activeSubPaymentId,
-          tier: subModal.pkg!.id,
-          hours: String(subModal.option!.hours),
-          price: String(subModal.option!.price),
-          packageName: subModal.pkg!.title,
+          tier: activePkgId,
+          hours: String(activeOptionHours),
+          price: String(activeOptionPrice),
+          packageName: activePkgTitle,
         });
 
         const res = await fetch(`/api/checkout?${params.toString()}`, {
           cache: "no-store",
         });
-        if (res.ok) {
+        if (res.ok && !hasConfirmedRef.current) {
           const data = await res.json();
           if (data.confirmed) {
+            hasConfirmedRef.current = true;
             clearInterval(interval);
             toast({
               title: "Assinatura Confirmada! 🎉",
-              description: `Suas ${subModal.option!.hours} horas já estão liberadas na sua carteira.`,
+              description: `Suas ${activeOptionHours} horas já estão liberadas na sua carteira.`,
             });
             handleCloseSubModal();
-            if (onSubscriptionSuccess) {
-              onSubscriptionSuccess();
+            if (onSubscriptionSuccessRef.current) {
+              onSubscriptionSuccessRef.current();
             }
           }
         }
       } catch (e) {
         console.error("Erro no polling da assinatura:", e);
+      } finally {
+        isPollingRef.current = false;
       }
-    }, 4000);
+    };
 
-    return () => clearInterval(interval);
+    const interval = setInterval(checkPaymentStatus, 4000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        checkPaymentStatus();
+      }
+    };
+
+    window.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+    };
   }, [
     activeSubPaymentId,
-    subModal.pkg,
-    subModal.option,
+    activePkgId,
+    activePkgTitle,
+    activeOptionHours,
+    activeOptionPrice,
     toast,
-    onSubscriptionSuccess,
+    handleCloseSubModal,
   ]);
 
   const scrollToTierCard = useCallback((tier: PassTier) => {
@@ -528,6 +571,8 @@ export function FusionPassModal({
   };
 
   const handleBuyPackage = (pkg: PlanPackage, option: PlanOption) => {
+    isPollingRef.current = false;
+    hasConfirmedRef.current = false;
     setPixQrCode(null);
     setPixCopyPaste(null);
     setActiveSubPaymentId(null);
@@ -546,7 +591,7 @@ export function FusionPassModal({
   };
 
   const confirmSubscription = async () => {
-    if (!subModal.pkg || !subModal.option) return;
+    if (!subModal.pkg || !subModal.option || isProcessingCheckout) return;
 
     const cleanCpf = holderCpf.replace(/\D/g, "");
     if (!cleanCpf || (cleanCpf.length !== 11 && cleanCpf.length !== 14)) {
@@ -640,8 +685,9 @@ export function FusionPassModal({
         );
       }
 
-      // Se for PIX, exibe o QR Code na tela e inicia o monitoramento automático
       if (paymentMethod === "PIX" && data.pixQrCode) {
+        hasConfirmedRef.current = false;
+        isPollingRef.current = false;
         setPixQrCode(data.pixQrCode);
         setPixCopyPaste(data.pixCopyPaste);
         setActiveSubPaymentId(data.paymentId);
@@ -653,15 +699,14 @@ export function FusionPassModal({
         return;
       }
 
-      // Se foi Cartão de Crédito e já confirmou
       toast({
         title: "Assinatura Ativa! 🎉",
         description: `Suas ${subModal.option.hours} horas foram adicionadas à carteira com sucesso.`,
       });
       handleCloseSubModal();
 
-      if (onSubscriptionSuccess) {
-        onSubscriptionSuccess();
+      if (onSubscriptionSuccessRef.current) {
+        onSubscriptionSuccessRef.current();
       }
     } catch (err: any) {
       toast({
@@ -880,9 +925,6 @@ export function FusionPassModal({
         </DialogContent>
       </Dialog>
 
-      {/* ======================================================== */}
-      {/* MODAL DE CHECKOUT RECORRENTE DA ASSINATURA (PIX/CARTÃO)   */}
-      {/* ======================================================== */}
       <Dialog
         open={subModal.isOpen}
         onOpenChange={(open) => !open && handleCloseSubModal()}
@@ -924,7 +966,6 @@ export function FusionPassModal({
               </div>
 
               <div className="p-5 sm:p-6 bg-white -mt-6 rounded-t-3xl relative z-10 flex flex-col gap-5 shadow-[0_-10px_20px_-10px_rgba(0,0,0,0.1)]">
-                {/* Resumo do Plano */}
                 <div className="flex justify-between items-center bg-stone-50 p-4 rounded-2xl border border-stone-200/80">
                   <div>
                     <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -947,7 +988,6 @@ export function FusionPassModal({
                   </div>
                 </div>
 
-                {/* SE JÁ GEROU O PIX DA ASSINATURA, MOSTRA O QR CODE */}
                 {pixQrCode ? (
                   <div className="space-y-4 text-center py-2 animate-in fade-in">
                     <div className="bg-emerald-50 border border-emerald-200/80 text-emerald-900 p-3 rounded-xl text-xs font-semibold">
@@ -994,7 +1034,6 @@ export function FusionPassModal({
                   </div>
                 ) : (
                   <>
-                    {/* Escolha do Método de Pagamento: PIX vs Cartão */}
                     <div>
                       <Label className="text-xs font-bold text-slate-700 mb-2 block">
                         Forma de pagamento da assinatura
@@ -1040,7 +1079,6 @@ export function FusionPassModal({
                       </div>
                     </div>
 
-                    {/* CPF do Assinante (Sempre visível caso não tenha no perfil, ou editável) */}
                     <div>
                       <Label className="text-xs font-bold text-slate-700">
                         CPF do titular da assinatura *
@@ -1053,7 +1091,6 @@ export function FusionPassModal({
                       />
                     </div>
 
-                    {/* Campos de Cartão de Crédito */}
                     {paymentMethod === "CREDIT_CARD" && (
                       <div className="space-y-3 bg-stone-50 p-3.5 rounded-2xl border border-stone-200/80 animate-in fade-in">
                         {userProfileData.cc_last4 && (
@@ -1156,7 +1193,6 @@ export function FusionPassModal({
                       </div>
                     )}
 
-                    {/* Resumo de Transparência */}
                     <div className="space-y-2.5 pt-1">
                       <div className="flex items-center gap-2.5 text-xs text-slate-600">
                         <Zap className="w-4 h-4 text-emerald-600 shrink-0" />

@@ -5,13 +5,10 @@ import {
   sendBookingNotificationEmails,
   sendPaymentNotificationEmails,
 } from "@/app/actions/send-email";
-import {
-  getBrazilDatePartsFromIso,
-  isBookingSlotBlockedByHoliday,
-} from "@/utils/brazil-holidays";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+
 const supabaseAdmin = createAdminClient(
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
@@ -26,22 +23,28 @@ function getAsaasConfig() {
     process.env.ASAAS_ACCESS_TOKEN ||
     process.env.ASAAS_TOKEN ||
     "";
+
   let apiKey = rawKey.trim().replace(/^["']|["']$/g, "");
+
   if (!apiKey) {
     throw new Error(
       "A variável ASAAS_API_KEY está vazia no seu ficheiro .env. Adicione ASAAS_API_KEY='$aact_...' e reinicie o servidor.",
     );
   }
+
   if (apiKey.startsWith("::") || apiKey.startsWith(":")) {
     throw new Error(
       "O Next.js cortou o início '$aact' da sua chave no .env! Coloque a chave entre ASPAS SIMPLES no .env (ex: ASAAS_API_KEY='$aact_...') e reinicie o terminal.",
     );
   }
+
   if (apiKey.startsWith("\\$")) {
     apiKey = apiKey.slice(1);
   }
+
   const isSandboxKey = apiKey.toLowerCase().includes("hmlg");
   const envUrl = (process.env.ASAAS_API_URL || "").trim().replace(/\/+$/, "");
+
   let apiUrl = envUrl;
   if (!apiUrl) {
     apiUrl = isSandboxKey
@@ -56,124 +59,8 @@ function getAsaasConfig() {
   ) {
     apiUrl = "https://api.asaas.com/v3";
   }
+
   return { apiKey, apiUrl };
-}
-
-function getNextMonthDateIso(): string {
-  return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .split("T")[0];
-}
-
-async function syncCouponUsesForConfirmedBookings(bookingIds: string[]) {
-  try {
-    if (!bookingIds || bookingIds.length === 0) return;
-
-    const { data: confirmedBookings } = await supabaseAdmin
-      .from("bookings")
-      .select(
-        "id, user_id, room_id, start_time, total_cost, agreed_value_brl, booking_origin, status, created_at",
-      )
-      .in("id", bookingIds)
-      .in("status", ["confirmed", "in_progress", "completed"]);
-
-    if (!confirmedBookings || confirmedBookings.length === 0) return;
-
-    const taggedBookings = confirmedBookings.filter((b: any) => {
-      const origin = String(b.booking_origin || "");
-      return origin.startsWith("campaign_") || origin.startsWith("coupon_");
-    });
-
-    if (taggedBookings.length === 0) return;
-
-    const roomIds = Array.from(
-      new Set(taggedBookings.map((b: any) => b.room_id).filter(Boolean)),
-    );
-    const { data: roomsData } = await supabaseAdmin
-      .from("rooms")
-      .select("id, address_details")
-      .in("id", roomIds);
-    const roomsMap = new Map<string, any>(
-      (roomsData || []).map((r: any) => [r.id, r]),
-    );
-
-    const affectedCouponIds = new Set<string>();
-
-    for (const b of taggedBookings) {
-      const origin = String(b.booking_origin || "");
-      const couponId = origin.replace(/^campaign_|^coupon_/, "").trim();
-      if (!couponId) continue;
-
-      const { data: existingUse } = await supabaseAdmin
-        .from("coupon_uses")
-        .select("id")
-        .eq("coupon_id", couponId)
-        .eq("booking_id", b.id)
-        .limit(1);
-
-      if (existingUse && existingUse.length > 0) {
-        affectedCouponIds.add(couponId);
-        continue;
-      }
-
-      const room = roomsMap.get(b.room_id);
-      let addr = room?.address_details || {};
-      if (typeof addr === "string") {
-        try {
-          addr = JSON.parse(addr);
-        } catch {
-          addr = {};
-        }
-      }
-      const pricing = addr?.pricing || {};
-      const brDate = new Date(
-        new Date(b.start_time).getTime() - 3 * 60 * 60 * 1000,
-      );
-      const dow = brDate.getUTCDay();
-      const hour = brDate.getUTCHours();
-      const commercial = Number(pricing.hourly || 45);
-      const basePrice =
-        dow === 0 || dow === 6
-          ? Number(pricing.weekend || commercial)
-          : hour >= 18 || hour < 8
-            ? Number(pricing.afterHours || commercial)
-            : commercial;
-
-      const rawTotal = Number(b.total_cost || 0);
-      const rawAgreed = Number(b.agreed_value_brl || 0);
-      const paidBrl = rawTotal >= 10 ? rawTotal : rawAgreed;
-      const discountApplied = Math.max(
-        0,
-        Number((basePrice - paidBrl).toFixed(2)),
-      );
-
-      await supabaseAdmin.from("coupon_uses").insert({
-        coupon_id: couponId,
-        user_id: b.user_id,
-        booking_id: b.id,
-        discount_applied: discountApplied,
-        used_at: b.created_at || new Date().toISOString(),
-      });
-
-      affectedCouponIds.add(couponId);
-    }
-
-    for (const cid of affectedCouponIds) {
-      const { count } = await supabaseAdmin
-        .from("coupon_uses")
-        .select("id", { count: "exact", head: true })
-        .eq("coupon_id", cid);
-
-      if (typeof count === "number") {
-        await supabaseAdmin
-          .from("coupons")
-          .update({ current_uses: count })
-          .eq("id", cid);
-      }
-    }
-  } catch (err) {
-    console.error("[Checkout] Erro ao sincronizar uso de campanha:", err);
-  }
 }
 
 async function activateSubscriptionAndCreditWallet(params: {
@@ -185,7 +72,6 @@ async function activateSubscriptionAndCreditWallet(params: {
   subscriptionId?: string;
   paymentMethod: string;
   packageName?: string;
-  nextDueDate?: string;
 }) {
   const {
     userId,
@@ -196,13 +82,15 @@ async function activateSubscriptionAndCreditWallet(params: {
     subscriptionId,
     paymentMethod,
     packageName,
-    nextDueDate,
   } = params;
+
   const normalizedTier = String(tier || "start").toLowerCase().trim();
   const numHours = Math.max(1, Number(hours || 1));
   const numPrice = Number(priceBrl || 0);
   const unitHourlyRate =
     numPrice > 0 ? (numPrice / numHours).toFixed(4) : "0.0000";
+
+  const idempotencyKey = `asaas_pay_${paymentId}`;
   const idempotencyTag = `[Asaas:${paymentId}]`;
   const paidTag = numPrice > 0 ? `[Paid:${numPrice.toFixed(2)}]` : "";
   const rateTag = Number(unitHourlyRate) > 0 ? `[Rate:${unitHourlyRate}]` : "";
@@ -210,67 +98,10 @@ async function activateSubscriptionAndCreditWallet(params: {
     ? "[Via:PIX]"
     : "[Via:CARTAO]";
 
-  const { data: existingTx } = await supabaseAdmin
-    .from("wallet_transactions")
-    .select("id")
-    .eq("user_id", userId)
-    .ilike("description", `%${idempotencyTag}%`)
-    .limit(1);
-  if (existingTx && existingTx.length > 0) {
-    return { alreadyCredited: true };
-  }
-
-  const resolvedAsaasSubId = String(subscriptionId || paymentId);
-  const resolvedNextDueDate =
-    nextDueDate && /^\d{4}-\d{2}-\d{2}$/.test(nextDueDate)
-      ? nextDueDate
-      : getNextMonthDateIso();
-
-  await supabaseAdmin
-    .from("subscriptions")
-    .update({ status: "INACTIVE" })
-    .eq("user_id", userId)
-    .eq("status", "ACTIVE");
-
-  const { data: existingSub } = await supabaseAdmin
-    .from("subscriptions")
-    .select("id")
-    .eq("asaas_subscription_id", resolvedAsaasSubId)
-    .maybeSingle();
-
-  if (existingSub?.id) {
-    const { error: subUpdateErr } = await supabaseAdmin
-      .from("subscriptions")
-      .update({
-        user_id: userId,
-        tier: normalizedTier,
-        hours: numHours,
-        status: "ACTIVE",
-        next_due_date: resolvedNextDueDate,
-      })
-      .eq("id", existingSub.id);
-    if (subUpdateErr) {
-      console.error("[Checkout] Erro ao atualizar assinatura:", subUpdateErr);
-    }
-  } else {
-    const { error: subInsertErr } = await supabaseAdmin
-      .from("subscriptions")
-      .insert({
-        user_id: userId,
-        asaas_subscription_id: resolvedAsaasSubId,
-        tier: normalizedTier,
-        hours: numHours,
-        status: "ACTIVE",
-        next_due_date: resolvedNextDueDate,
-      });
-    if (subInsertErr) {
-      console.error("[Checkout] Erro ao inserir assinatura:", subInsertErr);
-    }
-  }
-
   const expiresAt = new Date(
     Date.now() + 30 * 24 * 60 * 60 * 1000,
   ).toISOString();
+
   const description = `Assinatura ${packageName || `Fusion Pass (${normalizedTier.toUpperCase()})`} - +${numHours}h ${viaTag} ${paidTag} ${rateTag} ${idempotencyTag}`;
 
   const { error: walletErr } = await supabaseAdmin
@@ -282,9 +113,54 @@ async function activateSubscriptionAndCreditWallet(params: {
       tier: normalizedTier,
       description,
       expires_at: expiresAt,
+      idempotency_key: idempotencyKey,
     });
+
   if (walletErr) {
+    if (walletErr.code === "23505") {
+      return { alreadyCredited: true };
+    }
     throw new Error(`Erro ao creditar carteira: ${walletErr.message}`);
+  }
+
+  const resolvedAsaasSubId = String(subscriptionId || paymentId);
+
+  await supabaseAdmin
+    .from("subscriptions")
+    .update({ status: "INACTIVE" })
+    .eq("user_id", userId)
+    .eq("status", "ACTIVE")
+    .neq("asaas_subscription_id", resolvedAsaasSubId);
+
+  const { data: existingSub } = await supabaseAdmin
+    .from("subscriptions")
+    .select("id")
+    .eq("asaas_subscription_id", resolvedAsaasSubId)
+    .maybeSingle();
+
+  if (existingSub?.id) {
+    await supabaseAdmin
+      .from("subscriptions")
+      .update({
+        user_id: userId,
+        tier: normalizedTier,
+        hours: numHours,
+        status: "ACTIVE",
+      })
+      .eq("id", existingSub.id);
+  } else {
+    const { error: subInsertErr } = await supabaseAdmin
+      .from("subscriptions")
+      .insert({
+        user_id: userId,
+        asaas_subscription_id: resolvedAsaasSubId,
+        tier: normalizedTier,
+        hours: numHours,
+        status: "ACTIVE",
+      });
+    if (subInsertErr && subInsertErr.code !== "23505") {
+      console.error("[Checkout] Erro ao inserir assinatura:", subInsertErr);
+    }
   }
 
   const tierDisplay =
@@ -294,28 +170,25 @@ async function activateSubscriptionAndCreditWallet(params: {
         ? "VIP"
         : "BASIC";
 
-  const { error: notifErr } = await supabaseAdmin.from("notifications").insert({
-    user_id: userId,
-    type: "subscription_active",
-    title: "Seu Fusion Pass+ está Ativo!",
-    content: `Foram liberadas +${numHours}h (${tierDisplay}) na sua carteira digital.`,
-    link: "/dashboard",
-    is_read: false,
-  });
-  if (notifErr) {
-    console.error("[Checkout] Erro ao gravar notificação:", notifErr);
-  }
+  try {
+    await supabaseAdmin.from("notifications").insert({
+      user_id: userId,
+      type: "subscription_active",
+      title: "Seu Fusion Pass+ está Ativo!",
+      content: `Foram liberadas +${numHours}h (${tierDisplay}) na sua carteira digital.`,
+      link: "/dashboard",
+      is_read: false,
+    });
+  } catch {}
 
-  await sendPaymentNotificationEmails({
+  sendPaymentNotificationEmails({
     userId,
     amountBrl: numPrice,
     creditsAdded: numHours,
     tier: normalizedTier,
     paymentMethod,
     description: `${packageName || "Fusion Pass+"} (${numHours}h/mês)`,
-  }).catch((err) =>
-    console.error("[Checkout] Erro ao enviar e-mail de pagamento:", err),
-  );
+  }).catch(console.error);
 
   return { alreadyCredited: false };
 }
@@ -333,9 +206,11 @@ export async function GET(request: Request) {
       const {
         data: { user },
       } = await supabase.auth.getUser();
+
       if (!user) {
         return NextResponse.json({ error: "Não autenticado" }, { status: 401 });
       }
+
       const tier = searchParams.get("tier") || "start";
       const hours = Number(searchParams.get("hours") || 8);
       const price = Number(searchParams.get("price") || 0);
@@ -348,8 +223,10 @@ export async function GET(request: Request) {
         },
         cache: "no-store",
       });
+
       if (asaasRes.ok) {
         const paymentData = await asaasRes.json();
+
         if (
           paymentData.status === "RECEIVED" ||
           paymentData.status === "CONFIRMED"
@@ -364,12 +241,14 @@ export async function GET(request: Request) {
             paymentMethod: "PIX",
             packageName,
           });
+
           return NextResponse.json({
             confirmed: true,
             status: "confirmed",
           });
         }
       }
+
       return NextResponse.json({ confirmed: false, status: "pending" });
     }
 
@@ -415,23 +294,25 @@ export async function GET(request: Request) {
           cache: "no-store",
         },
       );
+
       if (asaasRes.ok) {
         const paymentData = await asaasRes.json();
+
         if (
           paymentData.status === "RECEIVED" ||
           paymentData.status === "CONFIRMED"
         ) {
-          const { data: samePayBookings } = await supabaseAdmin
+          await supabaseAdmin
             .from("bookings")
-            .select("id")
+            .update({
+              status: "confirmed",
+              cancelled_at: null,
+              cancelled_by: null,
+              cancelled_by_role: null,
+              cancellation_origin: null,
+              cancellation_reason: null,
+            })
             .eq("asaas_payment_id", booking.asaas_payment_id);
-
-          const confirmedIds = Array.from(
-            new Set([
-              bookingId,
-              ...(samePayBookings || []).map((x: any) => x.id),
-            ]),
-          );
 
           await supabaseAdmin
             .from("bookings")
@@ -443,10 +324,10 @@ export async function GET(request: Request) {
               cancellation_origin: null,
               cancellation_reason: null,
             })
-            .in("id", confirmedIds);
+            .eq("id", bookingId);
 
-          await syncCouponUsesForConfirmedBookings(confirmedIds);
-          await sendBookingNotificationEmails(bookingId).catch(console.error);
+          sendBookingNotificationEmails(bookingId).catch(console.error);
+
           return NextResponse.json({ confirmed: true, status: "confirmed" });
         }
 
@@ -474,6 +355,7 @@ export async function GET(request: Request) {
             })
             .eq("asaas_payment_id", booking.asaas_payment_id)
             .eq("status", "pending_payment");
+
           return NextResponse.json({
             confirmed: false,
             status: "payment_expired",
@@ -491,10 +373,8 @@ export async function GET(request: Request) {
               cancellation_reason: "Pagamento estornado no Asaas",
             })
             .eq("asaas_payment_id", booking.asaas_payment_id);
-          return NextResponse.json({
-            confirmed: false,
-            status: "cancelled",
-          });
+
+          return NextResponse.json({ confirmed: false, status: "cancelled" });
         }
       }
     }
@@ -523,6 +403,7 @@ async function getOrCreateAsaasCustomer(params: {
     fallbackCpf,
     fallbackCep,
   } = params;
+
   const cleanCpf = (fallbackCpf || profile?.cpf || "").replace(/\D/g, "");
   const cleanCep = (fallbackCep || profile?.cep || "").replace(/\D/g, "");
 
@@ -532,13 +413,25 @@ async function getOrCreateAsaasCustomer(params: {
     );
   }
 
+  const profileUpdates: Record<string, any> = {};
+  if (!profile?.cpf && cleanCpf) profileUpdates.cpf = cleanCpf;
+  if (!profile?.cep && cleanCep) profileUpdates.cep = cleanCep;
+  if (Object.keys(profileUpdates).length > 0) {
+    await supabaseAdmin
+      .from("profiles")
+      .update(profileUpdates)
+      .eq("id", userId);
+  }
+
   let asaasCustomerId = "";
+
   const searchRes = await fetch(`${apiUrl}/customers?cpfCnpj=${cleanCpf}`, {
     headers: {
       access_token: apiKey,
       "User-Agent": "FusionClinic/1.0",
     },
   });
+
   if (searchRes.ok) {
     const searchData = await searchRes.json();
     if (searchData.data && searchData.data.length > 0) {
@@ -572,6 +465,7 @@ async function getOrCreateAsaasCustomer(params: {
           undefined,
       }),
     });
+
     const customerResult = await createCustomerRes.json();
     if (!createCustomerRes.ok) {
       throw new Error(
@@ -582,30 +476,19 @@ async function getOrCreateAsaasCustomer(params: {
     asaasCustomerId = customerResult.id;
   }
 
-  const profileUpdates: Record<string, any> = {};
-  if (!profile?.cpf && cleanCpf) profileUpdates.cpf = cleanCpf;
-  if (!profile?.cep && cleanCep) profileUpdates.cep = cleanCep;
-  if (!profile?.asaas_customer_id && asaasCustomerId) {
-    profileUpdates.asaas_customer_id = asaasCustomerId;
-  }
-  if (Object.keys(profileUpdates).length > 0) {
-    await supabaseAdmin
-      .from("profiles")
-      .update(profileUpdates)
-      .eq("id", userId);
-  }
-
   return { asaasCustomerId, cleanCpf, cleanCep };
 }
 
 export async function POST(request: Request) {
   try {
     const { apiKey, apiUrl } = getAsaasConfig();
+
     const supabase = await createClient();
     const {
       data: { user },
       error: authError,
     } = await supabase.auth.getUser();
+
     if (authError || !user) {
       return NextResponse.json(
         { error: "Utilizador não autenticado." },
@@ -627,13 +510,12 @@ export async function POST(request: Request) {
       cardData,
       customerCpf,
       customerCep,
-      couponId,
     } = body;
 
     const { data: profile } = await supabaseAdmin
       .from("profiles")
       .select(
-        "full_name, email, cpf, cep, address_number, phone, whatsapp, asaas_customer_id, cc_token, cc_last4, cc_brand",
+        "full_name, email, cpf, cep, address_number, phone, whatsapp, cc_token, cc_last4, cc_brand",
       )
       .eq("id", user.id)
       .single();
@@ -684,12 +566,14 @@ export async function POST(request: Request) {
             "",
           );
           const finalCpf = (cardData.cpf || cleanCpf).replace(/\D/g, "");
+
           if (!finalCpf) {
             return NextResponse.json(
               { error: "Informe o CPF do titular do cartão." },
               { status: 400 },
             );
           }
+
           subscriptionPayload.creditCard = creditCard;
           subscriptionPayload.creditCardHolderInfo = {
             name: creditCard.holderName,
@@ -722,6 +606,7 @@ export async function POST(request: Request) {
         },
         body: JSON.stringify(subscriptionPayload),
       });
+
       const subResult = await subRes.json();
       if (!subRes.ok) {
         throw new Error(
@@ -758,28 +643,13 @@ export async function POST(request: Request) {
       const subPaymentsData = await subPaymentsRes.json();
       const firstPayment = subPaymentsData?.data?.[0];
 
-      if (firstPayment?.id && !firstPayment.externalReference) {
-        try {
-          await fetch(`${apiUrl}/payments/${firstPayment.id}`, {
-            method: "PUT",
-            headers: {
-              access_token: apiKey,
-              "Content-Type": "application/json",
-              "User-Agent": "FusionClinic/1.0",
-            },
-            body: JSON.stringify({
-              externalReference: externalRef,
-            }),
-          });
-        } catch {}
-      }
-
       if (method === "PIX") {
         if (!firstPayment?.id) {
           throw new Error(
             "Assinatura criada, mas a fatura PIX inicial não foi localizada.",
           );
         }
+
         const pixRes = await fetch(
           `${apiUrl}/payments/${firstPayment.id}/pixQrCode`,
           {
@@ -796,6 +666,7 @@ export async function POST(request: Request) {
               "Erro ao gerar QR Code PIX da assinatura.",
           );
         }
+
         return NextResponse.json({
           success: true,
           subscriptionId: subResult.id,
@@ -823,7 +694,9 @@ export async function POST(request: Request) {
             { status: 400 },
           );
         }
+
         const paymentIdForRecord = firstPayment?.id || subResult.id;
+
         await activateSubscriptionAndCreditWallet({
           userId: user.id,
           tier: selectedTier,
@@ -834,6 +707,7 @@ export async function POST(request: Request) {
           paymentMethod: "CREDIT_CARD",
           packageName: packageName || "Fusion Pass+",
         });
+
         return NextResponse.json({
           success: true,
           subscriptionId: subResult.id,
@@ -855,6 +729,7 @@ export async function POST(request: Request) {
         : paymentRef
           ? [paymentRef]
           : [];
+
     if (targetIds.length === 0 || !price) {
       return NextResponse.json(
         { error: "Dados incompletos para a reserva." },
@@ -863,10 +738,12 @@ export async function POST(request: Request) {
     }
 
     const primaryBookingId = targetIds[0];
+
     const { data: targetBookings, error: bErr } = await supabaseAdmin
       .from("bookings")
-      .select("id, room_id, start_time, end_time, status, booking_origin")
+      .select("id, room_id, start_time, end_time, status")
       .in("id", targetIds);
+
     if (bErr || !targetBookings || targetBookings.length === 0) {
       return NextResponse.json(
         { error: "Reserva base não encontrada." },
@@ -875,43 +752,8 @@ export async function POST(request: Request) {
     }
 
     const booking = targetBookings[0];
-
-    const { data: room } = await supabaseAdmin
-      .from("rooms")
-      .select("name, host_id, availability, blocked_dates")
-      .eq("id", booking.room_id)
-      .single();
-
-    for (const tb of targetBookings) {
-      const brParts = getBrazilDatePartsFromIso(tb.start_time);
-      if (
-        brParts &&
-        Array.isArray(room?.blocked_dates) &&
-        room.blocked_dates.includes(brParts.dateKey)
-      ) {
-        await supabaseAdmin.from("bookings").delete().in("id", targetIds);
-        return NextResponse.json(
-          { error: "Esta data está bloqueada pela clínica." },
-          { status: 409 },
-        );
-      }
-
-      const holidayCheck = isBookingSlotBlockedByHoliday(
-        room?.availability,
-        tb.start_time,
-      );
-      if (holidayCheck.blocked) {
-        await supabaseAdmin.from("bookings").delete().in("id", targetIds);
-        return NextResponse.json(
-          {
-            error: `Consultório fechado no feriado nacional (${holidayCheck.holidayName}) sem plantão liberado.`,
-          },
-          { status: 409 },
-        );
-      }
-    }
-
     const nowMs = Date.now();
+
     for (const tb of targetBookings) {
       const { data: conflicts } = await supabaseAdmin
         .from("bookings")
@@ -935,6 +777,7 @@ export async function POST(request: Request) {
         }
         return false;
       });
+
       if (isTaken) {
         await supabaseAdmin.from("bookings").delete().in("id", targetIds);
         return NextResponse.json(
@@ -946,6 +789,12 @@ export async function POST(request: Request) {
         );
       }
     }
+
+    const { data: room } = await supabaseAdmin
+      .from("rooms")
+      .select("name, host_id")
+      .eq("id", booking.room_id)
+      .single();
 
     const bookingDateStr = new Date(booking.start_time)
       .toISOString()
@@ -962,6 +811,7 @@ export async function POST(request: Request) {
       .maybeSingle();
 
     let recipientWalletId: string | null = null;
+
     if (activeCohostContract?.specialist_id) {
       const { data: cohostProfile } = await supabaseAdmin
         .from("profiles")
@@ -1013,12 +863,15 @@ export async function POST(request: Request) {
         paymentPayload.creditCardToken = profile.cc_token;
       } else if (creditCard && cardData) {
         paymentPayload.creditCard = creditCard;
+
         let finalCpf = cleanCpf;
         let finalCep = cleanCep;
+
         if (cardData.isThirdParty) {
           finalCpf = cardData.cpf?.replace(/\D/g, "") || finalCpf;
           finalCep = cardData.cep?.replace(/\D/g, "") || finalCep;
         }
+
         if (!finalCpf || !finalCep) {
           return NextResponse.json(
             {
@@ -1028,6 +881,7 @@ export async function POST(request: Request) {
             { status: 400 },
           );
         }
+
         paymentPayload.creditCardHolderInfo = {
           name: creditCard.holderName,
           email: profile?.email || user.email,
@@ -1054,6 +908,7 @@ export async function POST(request: Request) {
       },
       body: JSON.stringify(paymentPayload),
     });
+
     const paymentResult = await createPaymentRes.json();
     if (!createPaymentRes.ok) {
       throw new Error(
@@ -1070,20 +925,6 @@ export async function POST(request: Request) {
       })
       .in("id", targetIds);
 
-    if (couponId) {
-      const idsWithoutCampaignTag = targetBookings
-        .filter(
-          (tb: any) => !String(tb.booking_origin || "").startsWith("campaign_"),
-        )
-        .map((tb: any) => tb.id);
-      if (idsWithoutCampaignTag.length > 0) {
-        await supabaseAdmin
-          .from("bookings")
-          .update({ booking_origin: `coupon_${couponId}` })
-          .in("id", idsWithoutCampaignTag);
-      }
-    }
-
     if (billingType === "PIX") {
       const pixRes = await fetch(
         `${apiUrl}/payments/${paymentResult.id}/pixQrCode`,
@@ -1096,6 +937,7 @@ export async function POST(request: Request) {
       );
       const pixData = await pixRes.json();
       if (!pixRes.ok) throw new Error("Erro ao buscar QR Code PIX.");
+
       return NextResponse.json({
         success: true,
         paymentId: paymentResult.id,
@@ -1124,6 +966,7 @@ export async function POST(request: Request) {
           { status: 400 },
         );
       }
+
       if (cardData?.saveCard && paymentResult.creditCard?.creditCardToken) {
         await supabaseAdmin
           .from("profiles")
@@ -1134,6 +977,7 @@ export async function POST(request: Request) {
           })
           .eq("id", user.id);
       }
+
       if (
         paymentResult.status === "CONFIRMED" ||
         paymentResult.status === "RECEIVED"
@@ -1149,17 +993,14 @@ export async function POST(request: Request) {
             cancellation_reason: null,
           })
           .in("id", targetIds);
-
-        await syncCouponUsesForConfirmedBookings(targetIds);
-        await sendBookingNotificationEmails(primaryBookingId).catch(
-          console.error,
-        );
+        sendBookingNotificationEmails(primaryBookingId).catch(console.error);
         return NextResponse.json({
           success: true,
           paymentId: paymentResult.id,
           status: "CONFIRMED",
         });
       }
+
       if (paymentResult.status === "PENDING") {
         return NextResponse.json({
           success: true,
