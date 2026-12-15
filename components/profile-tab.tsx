@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
+import { computeWalletBalancesFIFO } from "@/utils/wallet-ledger";
 import { useToast } from "@/hooks/use-toast";
 import { format, parseISO, differenceInDays, addDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -15,7 +16,6 @@ import {
   Save,
   Loader2,
   Search,
-  ShieldCheck,
   AlertCircle,
   Wallet,
   ChevronRight,
@@ -44,6 +44,11 @@ import {
   CheckCircle2,
   AlertTriangle,
   TrendingUp,
+  QrCode,
+  CreditCard,
+  RotateCcw,
+  Sparkles,
+  Building2,
 } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
@@ -60,6 +65,7 @@ import {
 } from "@/components/ui/dialog";
 
 type ViewState = "overview" | "edit" | "wallet";
+type ExtractFilter = "all" | "in" | "usage" | "refund";
 
 interface PendingTransfer {
   id: string;
@@ -76,12 +82,46 @@ interface Transaction {
   tier: string;
   description: string;
   created_at: string;
-  expires_at?: string;
+  expires_at?: string | null;
 }
 
-// ==========================================
-// FUNÇÕES AUXILIARES GLOBAIS
-// ==========================================
+interface LinkedBookingRef {
+  id: string;
+  room_name: string;
+  created_at: string;
+  start_time: string;
+  end_time: string;
+  status: string;
+  cancelled_at: string | null;
+  cancelled_by_role: string | null;
+  cancellation_origin: string | null;
+  cancellation_reason: string | null;
+}
+
+type TxCategoryKind =
+  | "subscription"
+  | "usage"
+  | "refund"
+  | "admin_manual"
+  | "gift_in"
+  | "gift_out"
+  | "extension"
+  | "other";
+
+interface ParsedTransactionMeta {
+  kind: TxCategoryKind;
+  kindLabel: string;
+  kindBadgeClass: string;
+  cleanDescription: string;
+  paymentMethod: "PIX" | "Cartão" | null;
+  paidBrl: number | null;
+  hourlyRateBrl: number | null;
+  asaasPaymentId: string | null;
+  bookingRefPrefix: string | null;
+  tierLabel: string;
+  isCreditTx: boolean;
+}
+
 const isCredit = (type: string, amount: number) => {
   return (
     amount > 0 ||
@@ -89,12 +129,174 @@ const isCredit = (type: string, amount: number) => {
       "credit",
       "deposit",
       "recharge",
+      "package_purchase",
       "admin_bonus",
       "refund",
       "transfer_in",
     ].includes(type || "")
   );
 };
+
+function formatSafeDateTime(
+  iso?: string | null,
+  pattern = "dd/MM/yyyy 'às' HH:mm",
+): string {
+  if (!iso) return "—";
+  try {
+    return format(parseISO(iso), pattern, { locale: ptBR });
+  } catch {
+    return "—";
+  }
+}
+
+function formatTierDisplay(tier?: string | null): string {
+  const t = String(tier || "start")
+    .toLowerCase()
+    .trim();
+  if (t.includes("master") || t.includes("premium")) return "Premium";
+  if (t.includes("vip")) return "VIP";
+  return "Basic";
+}
+
+function formatCancellationActorForUser(role?: string | null): string {
+  if (role === "specialist") return "Você";
+  if (role === "admin") return "Administração Fusion";
+  if (role === "host") return "Anfitrião";
+  if (role === "system") return "Sistema (Automático)";
+  return "Não registrado";
+}
+
+function formatCancellationOrigin(origin?: string | null): string {
+  switch (origin) {
+    case "admin_panel":
+      return "Painel Administrativo";
+    case "specialist_app":
+      return "App do Profissional";
+    case "host_panel":
+      return "Painel do Anfitrião";
+    case "asaas_refund":
+      return "Estorno de pagamento";
+    default:
+      return origin || "Não informada";
+  }
+}
+
+function parseTransactionMeta(tx: Transaction): ParsedTransactionMeta {
+  const rawDesc = String(tx.description || "").trim();
+  const descLower = rawDesc.toLowerCase();
+  const typeLower = String(tx.type || "")
+    .toLowerCase()
+    .trim();
+  const amount = Number(tx.amount || 0);
+  const credit = isCredit(typeLower, amount);
+
+  const viaMatch = rawDesc.match(/\[Via:([^\]]+)\]/i);
+  let paymentMethod: "PIX" | "Cartão" | null = null;
+  if (viaMatch) {
+    paymentMethod = viaMatch[1].toUpperCase().includes("PIX")
+      ? "PIX"
+      : "Cartão";
+  } else if (descLower.includes("pix")) {
+    paymentMethod = "PIX";
+  } else if (descLower.includes("cartão") || descLower.includes("cartao")) {
+    paymentMethod = "Cartão";
+  }
+
+  const paidMatch = rawDesc.match(/\[Paid:(\d+(?:\.\d+)?)\]/i);
+  const paidBrl =
+    paidMatch && Number(paidMatch[1]) > 0 ? Number(paidMatch[1]) : null;
+
+  const rateMatch = rawDesc.match(/\[Rate:(\d+(?:\.\d+)?)\]/i);
+  const hourlyRateBrl =
+    rateMatch && Number(rateMatch[1]) > 0 ? Number(rateMatch[1]) : null;
+
+  const asaasMatch = rawDesc.match(/\[Asaas:([^\]]+)\]/i);
+  const asaasPaymentId = asaasMatch ? asaasMatch[1].trim() : null;
+
+  const bookingRefMatch = rawDesc.match(/\[#([a-f0-9]{6,12})\]/i);
+  const bookingRefPrefix = bookingRefMatch
+    ? bookingRefMatch[1].toLowerCase()
+    : null;
+
+  const cleanDescription = rawDesc
+    .replace(/\[Asaas:[^\]]+\]/gi, "")
+    .replace(/\[Paid:[^\]]+\]/gi, "")
+    .replace(/\[Rate:[^\]]+\]/gi, "")
+    .replace(/\[Via:[^\]]+\]/gi, "")
+    .replace(/\[#[a-f0-9]+\]/gi, "")
+    .replace(/\[Admin Manual\]/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s*-\s*$/g, "")
+    .trim();
+
+  let kind: TxCategoryKind = "other";
+  let kindLabel = credit ? "Crédito na Carteira" : "Débito na Carteira";
+  let kindBadgeClass = credit
+    ? "bg-emerald-50 text-emerald-700"
+    : "bg-zinc-100 text-zinc-700";
+
+  if (typeLower === "refund" || descLower.includes("estorno")) {
+    kind = "refund";
+    kindLabel = "Estorno de Cancelamento";
+    kindBadgeClass = "bg-blue-50 text-blue-700";
+  } else if (typeLower === "transfer_in") {
+    kind = "gift_in";
+    kindLabel = "Fusion Gift Recebido";
+    kindBadgeClass = "bg-amber-50 text-amber-800";
+  } else if (typeLower === "transfer_out") {
+    kind = "gift_out";
+    kindLabel = "Fusion Gift Enviado";
+    kindBadgeClass = "bg-amber-50 text-amber-800";
+  } else if (
+    typeLower === "admin_bonus" ||
+    typeLower === "admin_manual" ||
+    descLower.includes("admin manual") ||
+    descLower.includes("bônus admin") ||
+    descLower.includes("ajuste admin") ||
+    descLower.includes("cortesia")
+  ) {
+    kind = "admin_manual";
+    kindLabel = credit ? "Cortesia / Crédito Admin" : "Ajuste Admin";
+    kindBadgeClass = "bg-purple-50 text-purple-700";
+  } else if (
+    typeLower === "package_purchase" ||
+    descLower.includes("assinatura") ||
+    descLower.includes("fusion pass") ||
+    Boolean(asaasPaymentId)
+  ) {
+    kind = "subscription";
+    kindLabel = "Assinatura Fusion Pass+";
+    kindBadgeClass = "bg-emerald-50 text-emerald-700";
+  } else if (descLower.includes("extensão") || descLower.includes("extensao")) {
+    kind = "extension";
+    kindLabel = "Extensão de Sessão";
+    kindBadgeClass = "bg-orange-50 text-[#BF4B24]";
+  } else if (
+    !credit ||
+    typeLower === "booking" ||
+    typeLower === "usage" ||
+    descLower.includes("reserva")
+  ) {
+    kind = "usage";
+    kindLabel = "Uso em Reserva";
+    kindBadgeClass = "bg-orange-50 text-[#BF4B24]";
+  }
+
+  return {
+    kind,
+    kindLabel,
+    kindBadgeClass,
+    cleanDescription:
+      cleanDescription || (credit ? "Crédito na carteira" : "Uso em reserva"),
+    paymentMethod,
+    paidBrl,
+    hourlyRateBrl,
+    asaasPaymentId,
+    bookingRefPrefix,
+    tierLabel: formatTierDisplay(tx.tier),
+    isCreditTx: credit,
+  };
+}
 
 const isValidCPF = (cpf: string) => {
   cpf = cpf.replace(/[^\d]+/g, "");
@@ -115,7 +317,6 @@ const isValidCPF = (cpf: string) => {
   return true;
 };
 
-// ALGORITMO SÊNIOR DE GAMIFICAÇÃO
 const getTierInfo = (bookingsCount: number, isProfileComplete: boolean) => {
   if (!isProfileComplete) {
     return {
@@ -195,10 +396,11 @@ const RequiredAsterisk = () => (
 
 export function ProfileTab() {
   const router = useRouter();
-  const supabase = createClient();
+  const [supabase] = useState(() => createClient());
   const { toast } = useToast();
 
   const [view, setView] = useState<ViewState>("overview");
+  const [extractFilter, setExtractFilter] = useState<ExtractFilter>("all");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [cepLoading, setCepLoading] = useState(false);
@@ -206,11 +408,13 @@ export function ProfileTab() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [userBookingsForRef, setUserBookingsForRef] = useState<
+    LinkedBookingRef[]
+  >([]);
   const [loadingWallet, setLoadingWallet] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [bookingsCount, setBookingsCount] = useState(0);
 
-  // SÊNIOR: Estado da Assinatura
   const [activeSub, setActiveSub] = useState<any>(null);
   const [cancelingSub, setCancelingSub] = useState(false);
 
@@ -219,9 +423,7 @@ export function ProfileTab() {
     vip: 0,
     master: 0,
   });
-  const [nextExpiration, setNextExpiration] = useState<Date | null>(null);
 
-  // Estados dos Modais
   const [pendingTransfers, setPendingTransfers] = useState<PendingTransfer[]>(
     [],
   );
@@ -282,12 +484,13 @@ export function ProfileTab() {
           .single();
         if (error) throw error;
 
-        // Busca assinatura ativa
         const { data: subData } = await supabase
           .from("subscriptions")
           .select("*")
           .eq("user_id", user.id)
-          .eq("status", "ACTIVE")
+          .in("status", ["ACTIVE", "active"])
+          .order("created_at", { ascending: false })
+          .limit(1)
           .maybeSingle();
 
         setActiveSub(subData);
@@ -347,66 +550,117 @@ export function ProfileTab() {
       } = await supabase.auth.getUser();
       if (!user) return;
 
-      const { data, error } = await supabase
-        .from("wallet_transactions")
-        .select("id, amount, created_at, description, type, tier, expires_at")
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: false });
+      const [txRes, pendingRes, bookingsRes] = await Promise.all([
+        supabase
+          .from("wallet_transactions")
+          .select("id, amount, created_at, description, type, tier, expires_at")
+          .eq("user_id", user.id)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("credit_transfers")
+          .select("*")
+          .eq("sender_id", user.id)
+          .eq("status", "pending")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("bookings")
+          .select(
+            "id, created_at, start_time, end_time, status, cancelled_at, cancelled_by_role, cancellation_origin, cancellation_reason, rooms ( name )",
+          )
+          .eq("user_id", user.id)
+          .order("created_at", { ascending: false })
+          .limit(120),
+      ]);
 
-      if (error) throw error;
-      setTransactions(data || []);
+      if (txRes.error) throw txRes.error;
+      const txList = (txRes.data || []) as Transaction[];
+      setTransactions(txList);
 
-      let start = 0,
-        vip = 0,
-        master = 0;
-      const now = new Date();
-      let closestExp: Date | null = null;
-
-      data?.forEach((tx) => {
-        const amt = Number(tx.amount);
-        if (amt > 0 && tx.expires_at && new Date(tx.expires_at) < now) return;
-
-        if (tx.tier === "master") master += amt;
-        else if (tx.tier === "vip") vip += amt;
-        else start += amt;
-
-        if (amt > 0 && tx.expires_at) {
-          const expDate = new Date(tx.expires_at);
-          if (!closestExp || expDate < closestExp) closestExp = expDate;
-        }
+      const fifo = computeWalletBalancesFIFO(txList);
+      setWalletBalances({
+        start: fifo.start,
+        vip: fifo.vip,
+        master: fifo.master,
       });
 
-      // EFEITO CASCATA DE SALDOS (Visual)
-      if (start < 0) {
-        vip += start;
-        start = 0;
+      if (pendingRes.data) setPendingTransfers(pendingRes.data);
+
+      if (bookingsRes.data) {
+        const mappedRefs: LinkedBookingRef[] = bookingsRes.data.map(
+          (b: any) => {
+            const roomObj = Array.isArray(b.rooms) ? b.rooms[0] : b.rooms;
+            return {
+              id: b.id,
+              room_name: roomObj?.name || "Consultório Fusion",
+              created_at: b.created_at,
+              start_time: b.start_time,
+              end_time: b.end_time,
+              status: b.status,
+              cancelled_at: b.cancelled_at || null,
+              cancelled_by_role: b.cancelled_by_role || null,
+              cancellation_origin: b.cancellation_origin || null,
+              cancellation_reason: b.cancellation_reason || null,
+            };
+          },
+        );
+        setUserBookingsForRef(mappedRefs);
       }
-      if (vip < 0) {
-        master += vip;
-        vip = 0;
-      }
-
-      start = Math.max(0, start);
-      vip = Math.max(0, vip);
-      master = Math.max(0, master);
-
-      setWalletBalances({ start, vip, master });
-      setNextExpiration(closestExp);
-
-      const { data: pendingData } = await supabase
-        .from("credit_transfers")
-        .select("*")
-        .eq("sender_id", user.id)
-        .eq("status", "pending")
-        .order("created_at", { ascending: false });
-
-      if (pendingData) setPendingTransfers(pendingData);
     } catch (err) {
       console.error("Erro ao buscar transações:", err);
     } finally {
       setLoadingWallet(false);
     }
   }
+
+  const findLinkedBookingForTx = (
+    tx: Transaction,
+    meta: ParsedTransactionMeta,
+  ): LinkedBookingRef | null => {
+    if (userBookingsForRef.length === 0) return null;
+
+    if (meta.bookingRefPrefix) {
+      const exact = userBookingsForRef.find((b) =>
+        b.id.toLowerCase().startsWith(meta.bookingRefPrefix!),
+      );
+      if (exact) return exact;
+    }
+
+    if (
+      meta.kind !== "usage" &&
+      meta.kind !== "refund" &&
+      meta.kind !== "extension"
+    ) {
+      return null;
+    }
+
+    const txMs = tx.created_at ? new Date(tx.created_at).getTime() : 0;
+    if (!txMs) return null;
+
+    const descLower = String(tx.description || "").toLowerCase();
+
+    if (meta.kind === "refund") {
+      const matchCancelled = userBookingsForRef.find((b) => {
+        if (b.status !== "cancelled") return false;
+        const nameMatch = descLower.includes(b.room_name.toLowerCase());
+        if (!nameMatch) return false;
+        if (b.cancelled_at) {
+          return (
+            Math.abs(new Date(b.cancelled_at).getTime() - txMs) <= 3 * 60 * 1000
+          );
+        }
+        return false;
+      });
+      if (matchCancelled) return matchCancelled;
+    }
+
+    const matchByCreated = userBookingsForRef.find((b) => {
+      const nameMatch = descLower.includes(b.room_name.toLowerCase());
+      if (!nameMatch || !b.created_at) return false;
+      return Math.abs(new Date(b.created_at).getTime() - txMs) <= 3 * 60 * 1000;
+    });
+
+    return matchByCreated || null;
+  };
 
   const handleCancelSubscription = async () => {
     if (
@@ -457,6 +711,16 @@ export function ProfileTab() {
         new Date(a.expires_at!).getTime() - new Date(b.expires_at!).getTime(),
     );
   }, [transactions]);
+
+  const filteredTransactions = useMemo(() => {
+    return transactions.filter((tx) => {
+      const meta = parseTransactionMeta(tx);
+      if (extractFilter === "in") return meta.isCreditTx;
+      if (extractFilter === "usage") return !meta.isCreditTx;
+      if (extractFilter === "refund") return meta.kind === "refund";
+      return true;
+    });
+  }, [transactions, extractFilter]);
 
   const handleSendGift = async () => {
     if (!giftEmail || !giftAmount || Number(giftAmount) <= 0) {
@@ -537,25 +801,28 @@ export function ProfileTab() {
         description: "As horas retornaram para o seu saldo.",
       });
       fetchTransactions();
-    } catch (error) {
+    } catch {
       toast({ variant: "destructive", title: "Erro ao cancelar." });
     } finally {
       setActionLoading(false);
     }
   };
 
-  const totalBalance =
-    walletBalances.start + walletBalances.vip + walletBalances.master;
+  const totalBalance = Number(
+    (walletBalances.start + walletBalances.vip + walletBalances.master).toFixed(
+      2,
+    ),
+  );
 
   const handleLogout = async () => {
     setLoading(true);
     try {
       await supabase.auth.signOut();
-      for (let key in localStorage)
+      for (const key in localStorage)
         if (key.startsWith("sb-")) localStorage.removeItem(key);
       sessionStorage.clear();
       window.location.href = "/login";
-    } catch (error) {
+    } catch {
       toast({ variant: "destructive", title: "Erro ao sair" });
       setLoading(false);
     }
@@ -649,7 +916,7 @@ export function ProfileTab() {
         avatar_url: `${publicUrl}?t=${new Date().getTime()}`,
       });
       toast({ title: "Foto atualizada!" });
-    } catch (error: any) {
+    } catch {
       toast({ variant: "destructive", title: "Erro no upload" });
     } finally {
       setUploadingImage(false);
@@ -722,6 +989,29 @@ export function ProfileTab() {
     }
   };
 
+  const renderTxIcon = (meta: ParsedTransactionMeta) => {
+    switch (meta.kind) {
+      case "subscription":
+        return <Sparkles className="w-4 h-4 text-emerald-600" />;
+      case "refund":
+        return <RotateCcw className="w-4 h-4 text-blue-600" />;
+      case "gift_in":
+      case "gift_out":
+        return <Gift className="w-4 h-4 text-amber-600" />;
+      case "admin_manual":
+        return <Crown className="w-4 h-4 text-purple-600" />;
+      case "usage":
+      case "extension":
+        return <ArrowUpRight className="w-4 h-4 text-[#BF4B24]" />;
+      default:
+        return meta.isCreditTx ? (
+          <ArrowDownRight className="w-4 h-4 text-emerald-600" />
+        ) : (
+          <ArrowUpRight className="w-4 h-4 text-zinc-500" />
+        );
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex justify-center items-center py-32">
@@ -730,9 +1020,6 @@ export function ProfileTab() {
     );
   }
 
-  // ==========================================
-  // VIEW: CARTEIRA DIGITAL (WALLET)
-  // ==========================================
   if (view === "wallet") {
     return (
       <div className="p-4 lg:p-8 animate-in slide-in-from-right-8 duration-300 max-w-2xl mx-auto w-full pb-32">
@@ -749,7 +1036,7 @@ export function ProfileTab() {
                 Minha Carteira
               </h1>
               <p className="text-sm text-zinc-500 font-medium">
-                Gestão de créditos e histórico de uso.
+                Extrato detalhado de créditos, usos, estornos e validades.
               </p>
             </div>
           </div>
@@ -762,7 +1049,6 @@ export function ProfileTab() {
           </Button>
         </div>
 
-        {/* CARTÃO DE CRÉDITO DIGITAL LUXUOSO */}
         <div className="bg-zinc-900 p-6 md:p-8 rounded-3xl text-white shadow-xl relative overflow-hidden mb-8">
           <div className="absolute top-0 right-0 w-40 h-40 bg-[#BF4B24]/30 rounded-full blur-3xl -mr-10 -mt-10"></div>
           <div className="relative z-10 flex flex-col md:flex-row gap-8 justify-between">
@@ -770,7 +1056,7 @@ export function ProfileTab() {
               <p className="text-sm font-bold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-2">
                 <Wallet className="w-5 h-5" /> Saldo Disponível
               </p>
-              <h3 className="text-5xl font-black tracking-tight mb-5">
+              <h3 className="text-5xl font-black tracking-tight mb-5 tabular-nums">
                 {totalBalance}{" "}
                 <span className="text-2xl font-bold text-zinc-400 ml-1">
                   CR
@@ -779,7 +1065,6 @@ export function ProfileTab() {
               <div className="flex flex-col sm:flex-row gap-3 w-full">
                 <Button
                   onClick={() => {
-                    // Redireciona para a home, onde está a aba de compra
                     window.location.hash = "search";
                     window.dispatchEvent(new HashChangeEvent("hashchange"));
                   }}
@@ -796,7 +1081,7 @@ export function ProfileTab() {
               </div>
             </div>
 
-            <div className="bg-white/10 backdrop-blur-md rounded-xl p-5 border border-white/10 min-w-[200px] h-fit">
+            <div className="bg-white/10 backdrop-blur-md rounded-xl p-5 border border-white/10 min-w-[200px] h-fit tabular-nums">
               <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest mb-3">
                 Saldos por Categoria
               </p>
@@ -804,14 +1089,14 @@ export function ProfileTab() {
                 <span className="text-sm font-semibold flex items-center gap-1.5">
                   <Shield className="w-4 h-4 text-zinc-400" /> Basic
                 </span>
-                <span className="font-bold">{walletBalances.start}</span>
+                <span className="font-bold">{walletBalances.start}h</span>
               </div>
               <div className="flex justify-between items-center mb-2.5">
                 <span className="text-sm font-semibold flex items-center gap-1.5 text-[#BF4B24]">
                   <Star className="w-4 h-4" /> VIP
                 </span>
                 <span className="font-bold text-[#BF4B24]">
-                  {walletBalances.vip}
+                  {walletBalances.vip}h
                 </span>
               </div>
               <div className="flex justify-between items-center">
@@ -819,13 +1104,12 @@ export function ProfileTab() {
                   <Crown className="w-4 h-4" /> Premium
                 </span>
                 <span className="font-bold text-amber-500">
-                  {walletBalances.master}
+                  {walletBalances.master}h
                 </span>
               </div>
             </div>
           </div>
 
-          {/* NOVA TIMELINE DE VENCIMENTOS NO CARTÃO */}
           {allExpiringCredits.length > 0 && (
             <div className="relative z-10 mt-6 pt-5 border-t border-white/10">
               <div className="flex items-center justify-between mb-4">
@@ -842,12 +1126,11 @@ export function ProfileTab() {
               </div>
               <div className="space-y-2">
                 {allExpiringCredits.slice(0, 2).map((tx) => {
+                  const meta = parseTransactionMeta(tx);
                   const daysLeft = differenceInDays(
                     parseISO(tx.expires_at!),
                     new Date(),
                   );
-                  const isPremium = tx.tier === "master";
-                  const isVip = tx.tier === "vip";
 
                   return (
                     <div
@@ -857,22 +1140,22 @@ export function ProfileTab() {
                     >
                       <div className="flex justify-between items-start mb-2 gap-2">
                         <span className="text-xs font-bold text-zinc-300 truncate flex-1 group-hover:text-white transition-colors">
-                          {tx.description || "Movimentação Fusion"}
+                          {meta.cleanDescription}
                         </span>
                         <Badge className="bg-white/10 text-white border-0 shadow-none text-[8px] uppercase px-1.5 py-0 shrink-0">
-                          {isPremium ? "Premium" : isVip ? "VIP" : "Basic"}
+                          {meta.tierLabel}
                         </Badge>
                       </div>
                       <div className="flex justify-between items-end">
                         <span className="text-lg font-black text-white leading-none">
-                          {tx.amount}h
+                          +{tx.amount}h
                         </span>
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${daysLeft <= 5 ? "bg-red-500/20 text-red-400" : "bg-amber-500/20 text-amber-400"}`}
                         >
                           {daysLeft === 0
                             ? "Expira hoje"
-                            : `Expira em ${daysLeft} dias`}
+                            : `Expira em ${daysLeft} dias (${formatSafeDateTime(tx.expires_at, "dd/MM")})`}
                         </span>
                       </div>
                     </div>
@@ -883,7 +1166,6 @@ export function ProfileTab() {
           )}
         </div>
 
-        {/* CONVITES PENDENTES */}
         {pendingTransfers.length > 0 && (
           <section className="pt-2 mb-8">
             <h3 className="text-lg font-black text-zinc-900 flex items-center gap-2 mb-4">
@@ -905,9 +1187,10 @@ export function ProfileTab() {
                       </p>
                       <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest mt-0.5">
                         Enviado em{" "}
-                        {pt.created_at
-                          ? format(parseISO(pt.created_at), "dd/MM/yyyy")
-                          : "Recente"}
+                        {formatSafeDateTime(
+                          pt.created_at,
+                          "dd/MM/yyyy 'às' HH:mm",
+                        )}
                       </p>
                     </div>
                   </div>
@@ -917,11 +1200,7 @@ export function ProfileTab() {
                         {pt.amount}h
                       </span>
                       <Badge className="bg-zinc-100 text-zinc-600 border-0 shadow-none text-[9px] uppercase">
-                        {pt.tier === "master"
-                          ? "Premium"
-                          : pt.tier === "vip"
-                            ? "VIP"
-                            : "Basic"}
+                        {formatTierDisplay(pt.tier)}
                       </Badge>
                     </div>
                     <Button
@@ -939,69 +1218,174 @@ export function ProfileTab() {
           </section>
         )}
 
-        {/* EXTRATO ESTILO LIVELO */}
         <div>
-          <h3 className="text-lg font-black text-zinc-900 mb-4 flex items-center gap-2">
-            <History className="w-5 h-5 text-[#BF4B24]" /> Extrato
-          </h3>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <h3 className="text-lg font-black text-zinc-900 flex items-center gap-2">
+              <History className="w-5 h-5 text-[#BF4B24]" /> Extrato Detalhado
+            </h3>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide">
+              {[
+                { id: "all", label: `Todas (${transactions.length})` },
+                { id: "in", label: "Entradas" },
+                { id: "usage", label: "Usos" },
+                { id: "refund", label: "Estornos" },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setExtractFilter(tab.id as ExtractFilter)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                    extractFilter === tab.id
+                      ? "bg-zinc-900 text-white shadow-xs"
+                      : "bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-50"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="bg-white border border-zinc-200 rounded-3xl shadow-sm overflow-hidden flex flex-col">
             {loadingWallet ? (
               <div className="flex justify-center items-center py-16">
                 <Loader2 className="w-8 h-8 animate-spin text-zinc-300" />
               </div>
-            ) : transactions.length === 0 ? (
+            ) : filteredTransactions.length === 0 ? (
               <div className="text-center py-16 px-4">
                 <div className="w-16 h-16 bg-zinc-50 rounded-full flex items-center justify-center mx-auto mb-4">
                   <Receipt className="w-8 h-8 text-zinc-300" />
                 </div>
-                <p className="font-bold text-zinc-900">Nenhuma movimentação</p>
+                <p className="font-bold text-zinc-900">
+                  Nenhuma movimentação encontrada
+                </p>
                 <p className="text-sm text-zinc-500 font-medium mt-1">
-                  Seu extrato aparecerá aqui.
+                  Seu extrato detalhado aparecerá aqui.
                 </p>
               </div>
             ) : (
-              <div className="divide-y divide-zinc-100">
-                {transactions.map((tx) => {
-                  const credit = isCredit(tx.type, Number(tx.amount));
+              <div className="divide-y divide-zinc-100 tabular-nums">
+                {filteredTransactions.map((tx) => {
+                  const meta = parseTransactionMeta(tx);
+                  const linkedBooking = findLinkedBookingForTx(tx, meta);
+                  const isExpiredBatch =
+                    meta.isCreditTx &&
+                    Boolean(tx.expires_at) &&
+                    new Date(tx.expires_at!) < new Date();
+                  const daysToExpire =
+                    meta.isCreditTx && tx.expires_at && !isExpiredBatch
+                      ? differenceInDays(parseISO(tx.expires_at), new Date())
+                      : null;
+
                   return (
                     <div
                       key={tx.id}
                       onClick={() => setSelectedTx(tx)}
-                      className="p-5 flex flex-col gap-1 hover:bg-zinc-50 transition-colors cursor-pointer relative"
+                      className="p-5 flex items-start justify-between gap-4 hover:bg-zinc-50/90 transition-colors cursor-pointer group"
                     >
-                      <span className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest">
-                        {tx.created_at
-                          ? format(parseISO(tx.created_at), "dd/MM/yyyy", {
-                              locale: ptBR,
-                            })
-                          : "Recente"}
-                      </span>
-                      <span className="text-xs font-semibold text-zinc-500">
-                        {credit ? "Acúmulo / Crédito" : "Uso de Crédito"}
-                      </span>
-                      <span className="text-base font-black text-zinc-900 pr-16 truncate">
-                        {tx.description || "Movimentação Fusion"}
-                      </span>
-                      <span
-                        className={`text-xl font-black mt-1 ${credit ? "text-emerald-600" : "text-zinc-700"}`}
-                      >
-                        {credit ? "+" : ""} {tx.amount} horas
-                      </span>
+                      <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                        <div
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 border ${
+                            meta.isCreditTx
+                              ? "bg-emerald-50/70 border-emerald-100"
+                              : "bg-orange-50/70 border-orange-100"
+                          }`}
+                        >
+                          {renderTxIcon(meta)}
+                        </div>
 
-                      {credit && tx.expires_at && (
-                        <div className="mt-2 inline-flex items-center gap-1.5 bg-zinc-100/80 px-2 py-1 rounded-md w-fit">
-                          <Clock className="w-3.5 h-3.5 text-zinc-500" />
-                          <span className="text-[10px] font-bold text-zinc-600">
-                            Expira em{" "}
-                            {format(parseISO(tx.expires_at), "dd/MM/yyyy", {
-                              locale: ptBR,
-                            })}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${meta.kindBadgeClass}`}
+                            >
+                              {meta.kindLabel}
+                            </span>
+                            <span className="text-[10px] font-bold bg-zinc-100 text-zinc-600 px-2 py-0.5 rounded-md">
+                              {meta.tierLabel}
+                            </span>
+                            {meta.paymentMethod && (
+                              <span className="text-[10px] font-bold bg-zinc-100 text-zinc-700 px-2 py-0.5 rounded-md inline-flex items-center gap-1">
+                                {meta.paymentMethod === "PIX" ? (
+                                  <QrCode className="w-2.5 h-2.5 text-[#BF4B24]" />
+                                ) : (
+                                  <CreditCard className="w-2.5 h-2.5 text-zinc-600" />
+                                )}
+                                {meta.paymentMethod}
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="text-sm font-black text-zinc-900 leading-snug group-hover:text-[#BF4B24] transition-colors">
+                            {meta.cleanDescription}
+                          </p>
+
+                          <p className="text-[11px] font-semibold text-zinc-400 mt-1">
+                            {formatSafeDateTime(
+                              tx.created_at,
+                              "dd/MM/yyyy 'às' HH:mm",
+                            )}
+                            {meta.paidBrl
+                              ? ` • Pago R$ ${meta.paidBrl.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`
+                              : ""}
+                            {meta.hourlyRateBrl
+                              ? ` (R$ ${meta.hourlyRateBrl.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}/h)`
+                              : ""}
+                          </p>
+
+                          {linkedBooking &&
+                            meta.kind === "refund" &&
+                            linkedBooking.cancelled_by_role && (
+                              <p className="text-[11px] font-semibold text-blue-700 mt-1">
+                                Cancelado por{" "}
+                                {formatCancellationActorForUser(
+                                  linkedBooking.cancelled_by_role,
+                                )}
+                                {linkedBooking.cancelled_at
+                                  ? ` em ${formatSafeDateTime(linkedBooking.cancelled_at, "dd/MM 'às' HH:mm")}`
+                                  : ""}
+                              </p>
+                            )}
+
+                          {meta.isCreditTx && tx.expires_at && (
+                            <div
+                              className={`mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                isExpiredBatch
+                                  ? "bg-red-50 text-red-600"
+                                  : daysToExpire !== null && daysToExpire <= 7
+                                    ? "bg-amber-50 text-amber-700"
+                                    : "bg-zinc-100 text-zinc-600"
+                              }`}
+                            >
+                              <Clock className="w-3 h-3" />
+                              {isExpiredBatch
+                                ? `Expirou em ${formatSafeDateTime(tx.expires_at, "dd/MM/yyyy")}`
+                                : `Válido até ${formatSafeDateTime(tx.expires_at, "dd/MM/yyyy")}`}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="text-right">
+                          <span
+                            className={`text-lg font-black block leading-none ${
+                              meta.isCreditTx
+                                ? "text-emerald-600"
+                                : "text-zinc-900"
+                            }`}
+                          >
+                            {meta.isCreditTx ? "+" : "-"}
+                            {Math.abs(Number(tx.amount))}h
+                          </span>
+                          <span className="text-[10px] font-bold text-zinc-400">
+                            {Math.abs(Number(tx.amount)) === 1
+                              ? "crédito"
+                              : "créditos"}
                           </span>
                         </div>
-                      )}
-
-                      <div className="absolute right-5 top-1/2 -translate-y-1/2 text-zinc-300">
-                        <ChevronRight className="w-5 h-5" />
+                        <ChevronRight className="w-4 h-4 text-zinc-300 group-hover:text-[#BF4B24] transition-colors" />
                       </div>
                     </div>
                   );
@@ -1011,7 +1395,6 @@ export function ProfileTab() {
           </div>
         </div>
 
-        {/* MODAL: TIMELINE DE VENCIMENTOS */}
         <Dialog open={isTimelineOpen} onOpenChange={setIsTimelineOpen}>
           <DialogContent className="sm:max-w-md rounded-[2rem] p-6 bg-white border-0 [&>button]:hidden">
             <button
@@ -1046,12 +1429,11 @@ export function ProfileTab() {
                 </p>
               ) : (
                 allExpiringCredits.map((tx) => {
+                  const meta = parseTransactionMeta(tx);
                   const daysLeft = differenceInDays(
                     parseISO(tx.expires_at!),
                     new Date(),
                   );
-                  const isPremium = tx.tier === "master";
-                  const isVip = tx.tier === "vip";
 
                   return (
                     <div
@@ -1059,16 +1441,16 @@ export function ProfileTab() {
                       className="flex flex-col bg-zinc-50 rounded-xl p-4 border border-zinc-100"
                     >
                       <div className="flex justify-between items-start mb-2 gap-2">
-                        <span className="text-xs font-bold text-zinc-600 truncate flex-1">
-                          {tx.description || "Movimentação Fusion"}
+                        <span className="text-xs font-bold text-zinc-700 truncate flex-1">
+                          {meta.cleanDescription}
                         </span>
                         <Badge className="bg-white text-zinc-600 border border-zinc-200 shadow-none text-[8px] uppercase px-1.5 py-0 shrink-0">
-                          {isPremium ? "Premium" : isVip ? "VIP" : "Basic"}
+                          {meta.tierLabel}
                         </Badge>
                       </div>
                       <div className="flex justify-between items-end">
                         <span className="text-xl font-black text-zinc-900 leading-none">
-                          {tx.amount}h
+                          +{tx.amount}h
                         </span>
                         <div className="text-right">
                           <span
@@ -1079,7 +1461,7 @@ export function ProfileTab() {
                               : `Expira em ${daysLeft} dias`}
                           </span>
                           <span className="text-[10px] font-bold text-zinc-400">
-                            {format(parseISO(tx.expires_at!), "dd/MM/yyyy")}
+                            {formatSafeDateTime(tx.expires_at, "dd/MM/yyyy")}
                           </span>
                         </div>
                       </div>
@@ -1091,7 +1473,6 @@ export function ProfileTab() {
           </DialogContent>
         </Dialog>
 
-        {/* MODAL DE TRANSFERÊNCIA */}
         <Dialog open={isGiftModalOpen} onOpenChange={setIsGiftModalOpen}>
           <DialogContent className="sm:max-w-md rounded-[2rem] p-6 bg-white border-0 [&>button]:hidden">
             <button
@@ -1183,15 +1564,14 @@ export function ProfileTab() {
           </DialogContent>
         </Dialog>
 
-        {/* MODAL DETALHES DA TRANSAÇÃO */}
         <Dialog
           open={!!selectedTx}
           onOpenChange={(open) => !open && setSelectedTx(null)}
         >
-          <DialogContent className="sm:max-w-sm rounded-[2rem] p-0 overflow-hidden bg-white border-0 gap-0 [&>button]:hidden">
+          <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto rounded-[2rem] p-0 bg-white border-0 gap-0 [&>button]:hidden">
             <button
               onClick={() => setSelectedTx(null)}
-              className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full bg-zinc-200/50 hover:bg-zinc-200 text-zinc-600 transition-colors z-50"
+              className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full bg-zinc-200/70 hover:bg-zinc-200 text-zinc-700 transition-colors z-50"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1203,94 +1583,215 @@ export function ProfileTab() {
 
             {selectedTx &&
               (() => {
-                const credit = isCredit(
-                  selectedTx.type,
-                  Number(selectedTx.amount),
-                );
-                const isTransfer = selectedTx.type?.includes("transfer");
-
-                const tierName =
-                  selectedTx.tier === "master"
-                    ? "Premium"
-                    : selectedTx.tier === "vip"
-                      ? "VIP"
-                      : "Basic";
+                const meta = parseTransactionMeta(selectedTx);
+                const linkedBooking = findLinkedBookingForTx(selectedTx, meta);
+                const isTransfer =
+                  meta.kind === "gift_in" || meta.kind === "gift_out";
+                const isExpiredBatch =
+                  meta.isCreditTx &&
+                  Boolean(selectedTx.expires_at) &&
+                  new Date(selectedTx.expires_at!) < new Date();
 
                 return (
-                  <div className="flex flex-col">
+                  <div className="flex flex-col tabular-nums">
                     <div
-                      className={`p-8 pb-12 flex flex-col items-center justify-center text-center ${credit ? "bg-emerald-50" : "bg-zinc-50"}`}
+                      className={`p-7 pb-11 flex flex-col items-center justify-center text-center ${
+                        meta.isCreditTx ? "bg-emerald-50" : "bg-zinc-50"
+                      }`}
                     >
                       <div
-                        className={`w-16 h-16 rounded-full flex items-center justify-center mb-4 shadow-sm border ${credit ? "bg-white border-emerald-100" : "bg-white border-zinc-200"}`}
+                        className={`w-14 h-14 rounded-full flex items-center justify-center mb-3 shadow-sm border ${
+                          meta.isCreditTx
+                            ? "bg-white border-emerald-100"
+                            : "bg-white border-zinc-200"
+                        }`}
                       >
                         {isTransfer ? (
-                          <ArrowRightLeft
-                            className={`w-8 h-8 ${credit ? "text-emerald-500" : "text-zinc-400"}`}
-                          />
-                        ) : credit ? (
-                          <ArrowDownRight className="w-8 h-8 text-emerald-500" />
+                          <ArrowRightLeft className="w-7 h-7 text-amber-600" />
+                        ) : meta.kind === "refund" ? (
+                          <RotateCcw className="w-7 h-7 text-blue-600" />
+                        ) : meta.isCreditTx ? (
+                          <ArrowDownRight className="w-7 h-7 text-emerald-600" />
                         ) : (
-                          <ArrowUpRight className="w-8 h-8 text-zinc-400" />
+                          <ArrowUpRight className="w-7 h-7 text-[#BF4B24]" />
                         )}
                       </div>
-                      <p className="text-xs font-black text-zinc-400 uppercase tracking-widest mb-2">
-                        {credit ? "Entrada de Crédito" : "Saída de Crédito"}
-                      </p>
-                      <h3
-                        className={`text-4xl font-black ${credit ? "text-emerald-600" : "text-zinc-900"}`}
+                      <span
+                        className={`text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-full mb-2 ${meta.kindBadgeClass}`}
                       >
-                        {credit ? "+" : ""}
-                        {selectedTx.amount}h
+                        {meta.kindLabel}
+                      </span>
+                      <h3
+                        className={`text-4xl font-black ${
+                          meta.isCreditTx ? "text-emerald-600" : "text-zinc-900"
+                        }`}
+                      >
+                        {meta.isCreditTx ? "+" : "-"}
+                        {Math.abs(Number(selectedTx.amount))}h
                       </h3>
                     </div>
 
-                    <div className="p-6 space-y-5 bg-white -mt-6 rounded-t-3xl relative z-10 shadow-[0_-10px_20px_-10px_rgba(0,0,0,0.05)]">
+                    <div className="p-6 space-y-4 bg-white -mt-6 rounded-t-3xl relative z-10 shadow-[0_-10px_20px_-10px_rgba(0,0,0,0.05)] text-xs">
                       <div>
-                        <p className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">
-                          Descrição do Lançamento
+                        <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-1">
+                          Descrição
                         </p>
-                        <p className="font-black text-zinc-900 text-lg leading-tight">
-                          {selectedTx.description}
+                        <p className="font-black text-zinc-900 text-base leading-snug">
+                          {meta.cleanDescription}
                         </p>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-4 border-t border-zinc-100 pt-4">
-                        <div>
-                          <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-1">
-                            Data da Operação
-                          </p>
-                          <p className="font-bold text-zinc-900">
-                            {selectedTx.created_at
-                              ? format(
-                                  parseISO(selectedTx.created_at),
-                                  "dd/MM/yyyy",
-                                )
-                              : "Recente"}
-                          </p>
+                      <div className="p-3.5 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">
+                            Data e hora exata:
+                          </span>
+                          <strong className="text-zinc-900 text-right">
+                            {formatSafeDateTime(
+                              selectedTx.created_at,
+                              "dd/MM/yyyy 'às' HH:mm:ss",
+                            )}
+                          </strong>
                         </div>
-                        <div>
-                          <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-1">
-                            Categoria
-                          </p>
-                          <Badge className="bg-zinc-100 text-zinc-700 border-0 shadow-none hover:bg-zinc-100">
-                            {tierName}
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">Categoria:</span>
+                          <Badge className="bg-white text-zinc-700 border border-zinc-200 shadow-none text-[10px]">
+                            {meta.tierLabel}
                           </Badge>
                         </div>
+                        {meta.paymentMethod && (
+                          <div className="flex justify-between gap-2">
+                            <span className="text-zinc-500">
+                              Forma de pagamento:
+                            </span>
+                            <strong className="text-zinc-900">
+                              {meta.paymentMethod}
+                            </strong>
+                          </div>
+                        )}
+                        {meta.paidBrl !== null && (
+                          <div className="flex justify-between gap-2">
+                            <span className="text-zinc-500">Valor pago:</span>
+                            <strong className="text-emerald-700">
+                              R${" "}
+                              {meta.paidBrl.toLocaleString("pt-BR", {
+                                minimumFractionDigits: 2,
+                              })}
+                              {meta.hourlyRateBrl
+                                ? ` (R$ ${meta.hourlyRateBrl.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}/h)`
+                                : ""}
+                            </strong>
+                          </div>
+                        )}
+                        {meta.asaasPaymentId && (
+                          <div className="flex justify-between gap-2">
+                            <span className="text-zinc-500">
+                              Ref. Pagamento:
+                            </span>
+                            <span className="font-mono font-bold text-zinc-700">
+                              {meta.asaasPaymentId}
+                            </span>
+                          </div>
+                        )}
                       </div>
 
-                      {credit && selectedTx.expires_at && (
-                        <div className="border-t border-zinc-100 pt-4 bg-amber-50/50 -mx-6 px-6 pb-4 mt-4">
-                          <p className="text-[10px] font-bold text-amber-600 uppercase tracking-wider flex items-center gap-1.5 mb-1">
-                            <Clock className="w-3.5 h-3.5" /> Validade dos
-                            Créditos
+                      {linkedBooking && (
+                        <div className="p-3.5 rounded-2xl bg-blue-50/70 border border-blue-200/80 space-y-1.5">
+                          <p className="text-[10px] font-black uppercase tracking-wider text-blue-800 flex items-center gap-1.5">
+                            <Building2 className="w-3.5 h-3.5" />
+                            Reserva Vinculada
                           </p>
-                          <p className="font-black text-amber-700 text-lg">
-                            {format(
-                              parseISO(selectedTx.expires_at),
+                          <div className="flex justify-between gap-2">
+                            <span className="text-blue-900/70">Sala:</span>
+                            <strong className="text-blue-950">
+                              {linkedBooking.room_name}
+                            </strong>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-blue-900/70">
+                              Horário reservado:
+                            </span>
+                            <strong className="text-blue-950">
+                              {formatSafeDateTime(
+                                linkedBooking.start_time,
+                                "dd/MM/yyyy",
+                              )}{" "}
+                              •{" "}
+                              {formatSafeDateTime(
+                                linkedBooking.start_time,
+                                "HH:mm",
+                              )}{" "}
+                              às{" "}
+                              {formatSafeDateTime(
+                                linkedBooking.end_time,
+                                "HH:mm",
+                              )}
+                            </strong>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-blue-900/70">
+                              Reservada em:
+                            </span>
+                            <span className="font-semibold text-blue-950">
+                              {formatSafeDateTime(
+                                linkedBooking.created_at,
+                                "dd/MM/yyyy 'às' HH:mm",
+                              )}
+                            </span>
+                          </div>
+                          {linkedBooking.cancelled_at && (
+                            <>
+                              <div className="pt-1.5 mt-1.5 border-t border-blue-200/80 flex justify-between gap-2">
+                                <span className="text-blue-900/70">
+                                  Cancelada em:
+                                </span>
+                                <strong className="text-blue-950">
+                                  {formatSafeDateTime(
+                                    linkedBooking.cancelled_at,
+                                    "dd/MM/yyyy 'às' HH:mm",
+                                  )}
+                                </strong>
+                              </div>
+                              <div className="flex justify-between gap-2">
+                                <span className="text-blue-900/70">
+                                  Cancelada por:
+                                </span>
+                                <strong className="text-blue-950">
+                                  {formatCancellationActorForUser(
+                                    linkedBooking.cancelled_by_role,
+                                  )}{" "}
+                                  (
+                                  {formatCancellationOrigin(
+                                    linkedBooking.cancellation_origin,
+                                  )}
+                                  )
+                                </strong>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {meta.isCreditTx && selectedTx.expires_at && (
+                        <div
+                          className={`p-3.5 rounded-2xl border flex items-center justify-between ${
+                            isExpiredBatch
+                              ? "bg-red-50 border-red-200 text-red-800"
+                              : "bg-amber-50/70 border-amber-200 text-amber-900"
+                          }`}
+                        >
+                          <span className="font-bold flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5" />
+                            {isExpiredBatch
+                              ? "Lote expirado em"
+                              : "Validade dos créditos"}
+                          </span>
+                          <strong className="text-sm font-black">
+                            {formatSafeDateTime(
+                              selectedTx.expires_at,
                               "dd/MM/yyyy",
                             )}
-                          </p>
+                          </strong>
                         </div>
                       )}
                     </div>
@@ -1300,7 +1801,6 @@ export function ProfileTab() {
           </DialogContent>
         </Dialog>
 
-        {/* MODAL COMO FUNCIONA */}
         <Dialog open={isHowItWorksOpen} onOpenChange={setIsHowItWorksOpen}>
           <DialogContent className="sm:max-w-md rounded-[2rem] p-6 bg-white border-0 [&>button]:hidden">
             <button
@@ -1348,7 +1848,7 @@ export function ProfileTab() {
                   </h4>
                   <p className="text-sm text-zinc-500 font-medium leading-relaxed mt-1">
                     Pacotes de alto padrão podem alugar salas de padrão menor.
-                    Ex: Se você usar suas horas "Premium" em uma sala "Basic", o
+                    Ex: Se você usar suas horas “Premium” em uma sala “Basic”, o
                     sistema descontará da sua carteira Premium automaticamente.
                   </p>
                 </div>
@@ -1382,13 +1882,9 @@ export function ProfileTab() {
     );
   }
 
-  // ==========================================
-  // VIEW: VISÃO GERAL (OVERVIEW) E EDIT
-  // ==========================================
   if (view === "overview") {
     const tierInfo = getTierInfo(bookingsCount, !!isProfileComplete);
 
-    // SÊNIOR: Cálculo de Economia da Assinatura e Métricas
     let subUsagePercent = 0;
     let subSavedAmount = 0;
     let subNextRenewal = "";
@@ -1414,10 +1910,11 @@ export function ProfileTab() {
       subSavedAmount = totalPlanHours * discountPerHour;
       subPrice = totalPlanHours * (baseHourlyRate - discountPerHour);
 
-      // Fallback da data de renovação
-      subNextRenewal = activeSub.current_period_end
-        ? format(parseISO(activeSub.current_period_end), "dd/MM/yyyy")
-        : format(addDays(new Date(), 28), "dd/MM/yyyy");
+      const renewalRaw =
+        activeSub.next_due_date || activeSub.current_period_end || null;
+      subNextRenewal = renewalRaw
+        ? formatSafeDateTime(renewalRaw, "dd/MM/yyyy")
+        : format(addDays(new Date(), 30), "dd/MM/yyyy");
 
       TierIcon =
         activeSub.tier === "master"
@@ -1511,9 +2008,9 @@ export function ProfileTab() {
         >
           <div>
             <p className="text-xs font-bold text-white/90 uppercase tracking-widest mb-1 flex items-center gap-2">
-              <Wallet className="w-4 h-4" /> Créditos Totais
+              <Wallet className="w-4 h-4" /> Créditos Totais & Extrato
             </p>
-            <div className="flex items-baseline gap-1.5">
+            <div className="flex items-baseline gap-1.5 tabular-nums">
               <span className="text-5xl font-black">{totalBalance}</span>
               <span className="text-xl font-bold text-white/90">CR</span>
             </div>
@@ -1523,7 +2020,6 @@ export function ProfileTab() {
           </div>
         </div>
 
-        {/* SÊNIOR: DASHBOARD DE ASSINATURA */}
         {activeSub && (
           <div className="bg-white rounded-[2rem] p-6 shadow-sm border border-zinc-200 flex flex-col relative overflow-hidden">
             <div
@@ -1531,7 +2027,6 @@ export function ProfileTab() {
             />
 
             <div className="relative z-10 flex flex-col gap-6">
-              {/* Header da Assinatura */}
               <div className="flex justify-between items-start">
                 <div className="flex items-center gap-3">
                   <div
@@ -1543,8 +2038,8 @@ export function ProfileTab() {
                     <p className="text-[10px] font-black text-zinc-400 uppercase tracking-widest mb-0.5">
                       Assinatura Ativa
                     </p>
-                    <h3 className="text-xl font-black text-zinc-900 leading-tight capitalize">
-                      Fusion Pass {activeSub.tier}
+                    <h3 className="text-xl font-black text-zinc-900 leading-tight">
+                      Fusion Pass+ {formatTierDisplay(activeSub.tier)}
                     </h3>
                   </div>
                 </div>
@@ -1553,8 +2048,7 @@ export function ProfileTab() {
                 </Badge>
               </div>
 
-              {/* Grid de Métricas do Manager */}
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-3 tabular-nums">
                 <div className="bg-zinc-50 rounded-xl p-3 border border-zinc-100">
                   <p className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-1 flex items-center gap-1.5">
                     <CalendarDays className="w-3 h-3" /> Renovação
@@ -1584,14 +2078,13 @@ export function ProfileTab() {
                 </div>
               </div>
 
-              {/* Barra de Consumo Inteligente Integrada à Carteira */}
-              <div className="bg-zinc-50 border border-zinc-100 rounded-xl p-4">
+              <div className="bg-zinc-50 border border-zinc-100 rounded-xl p-4 tabular-nums">
                 <div className="flex justify-between items-end mb-2">
                   <p className="text-xs font-bold text-zinc-600">
                     Uso do Pacote Atual
                   </p>
                   <p className="text-xs font-black text-zinc-900">
-                    {totalPlanHours - hoursLeft}{" "}
+                    {Math.max(0, totalPlanHours - hoursLeft)}{" "}
                     <span className="text-zinc-400 font-medium">
                       de {totalPlanHours}h
                     </span>
@@ -1616,7 +2109,6 @@ export function ProfileTab() {
                 )}
               </div>
 
-              {/* Ações */}
               <div className="pt-2 flex justify-between items-center gap-4">
                 <Button
                   onClick={handleCancelSubscription}
@@ -1634,7 +2126,7 @@ export function ProfileTab() {
                   className="bg-zinc-900 hover:bg-zinc-800 text-white font-bold text-xs rounded-xl shadow-md"
                 >
                   <History className="w-4 h-4 mr-2" />
-                  Ver Histórico
+                  Ver Extrato
                 </Button>
               </div>
             </div>
@@ -1724,9 +2216,6 @@ export function ProfileTab() {
     );
   }
 
-  // ==========================================
-  // VIEW: EDITAR DADOS (EDIT)
-  // ==========================================
   return (
     <div className="p-4 lg:p-8 animate-in slide-in-from-right-8 duration-300 max-w-4xl mx-auto w-full pb-32">
       <div className="mb-6 flex items-center gap-4">

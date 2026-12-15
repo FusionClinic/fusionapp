@@ -1,19 +1,16 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createClient } from "@/utils/supabase/client";
+import { computeWalletBalancesFIFO } from "@/utils/wallet-ledger";
 import {
   Search,
-  Filter,
-  Eye,
-  ShieldCheck,
   Mail,
   Phone,
   MapPin,
   Calendar as CalendarIcon,
   Clock,
   TrendingUp,
-  Award,
   Wallet,
   Stethoscope,
   ChevronLeft,
@@ -33,9 +30,16 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Receipt,
-  Download,
   FileSpreadsheet,
   Gem,
+  LogIn,
+  LogOut,
+  Activity,
+  QrCode,
+  RotateCcw,
+  Sparkles,
+  Gift,
+  Building2,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -43,6 +47,9 @@ import { Badge } from "@/components/ui/badge";
 import { format, parseISO, differenceInDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { useToast } from "@/hooks/use-toast";
+
+const ACTIVE_FINANCIAL_STATUSES = ["confirmed", "in_progress", "completed"];
+const INACTIVE_STATUSES = ["cancelled", "payment_expired", "payment_failed"];
 
 interface Specialist {
   id: string;
@@ -62,6 +69,7 @@ interface Specialist {
   ltv: number;
   bookingsCount: number;
   canceledCount: number;
+  unpaidCount: number;
   lastBookingDate: string | null;
   tier: "Iniciante" | "Bronze" | "Prata" | "Ouro" | "Diamante";
   status: "active" | "pending" | "blocked";
@@ -70,11 +78,42 @@ interface Specialist {
   plan: string;
 }
 
+type TxCategoryKind =
+  | "subscription"
+  | "usage"
+  | "refund"
+  | "admin_manual"
+  | "gift_in"
+  | "gift_out"
+  | "extension"
+  | "other";
+
+interface ParsedTransactionMeta {
+  kind: TxCategoryKind;
+  kindLabel: string;
+  kindBadgeClass: string;
+  cleanDescription: string;
+  paymentMethod: "PIX" | "Cartão" | null;
+  paidBrl: number | null;
+  hourlyRateBrl: number | null;
+  asaasPaymentId: string | null;
+  bookingRefPrefix: string | null;
+  tierLabel: string;
+  isCreditTx: boolean;
+}
+
 function normalizeTier(tier?: string | null): "start" | "vip" | "master" {
   const t = (tier || "start").toLowerCase().trim();
-  if (t.includes("master")) return "master";
+  if (t.includes("master") || t.includes("premium")) return "master";
   if (t.includes("vip")) return "vip";
   return "start";
+}
+
+function formatTierDisplay(tier?: string | null): string {
+  const norm = normalizeTier(tier);
+  if (norm === "master") return "Premium";
+  if (norm === "vip") return "VIP";
+  return "Basic";
 }
 
 function calculateSlotUnits(startIso: string, endIso: string): number {
@@ -85,7 +124,203 @@ function calculateSlotUnits(startIso: string, endIso: string): number {
   return Math.max(1, Math.round(diffMinutes / 55));
 }
 
-// Motor Sênior de Exportação para Excel (CSV compatível com o Brasil)
+function formatSafeDateTime(
+  iso?: string | null,
+  pattern = "dd/MM/yyyy 'às' HH:mm",
+): string {
+  if (!iso) return "—";
+  try {
+    return format(parseISO(iso), pattern, { locale: ptBR });
+  } catch {
+    return "—";
+  }
+}
+
+function formatCancellationActor(
+  role?: string | null,
+  name?: string | null,
+): string {
+  const cleanName = name?.trim() || "";
+  if (role === "admin") return cleanName ? `Admin (${cleanName})` : "Admin";
+  if (role === "specialist")
+    return cleanName ? `Profissional (${cleanName})` : "Próprio usuário";
+  if (role === "host")
+    return cleanName ? `Anfitrião (${cleanName})` : "Anfitrião";
+  if (role === "system") return "Sistema (Automático)";
+  return cleanName || "Não registrado";
+}
+
+function formatCancellationOrigin(origin?: string | null): string {
+  switch (origin) {
+    case "admin_panel":
+      return "Painel Admin";
+    case "specialist_app":
+      return "App do Profissional";
+    case "host_panel":
+      return "Painel do Anfitrião";
+    case "asaas_overdue":
+    case "asaas_polling_overdue":
+      return "Asaas (Cobrança vencida)";
+    case "asaas_deleted":
+    case "asaas_polling_deleted":
+      return "Asaas (Cobrança removida)";
+    case "asaas_refund":
+      return "Asaas (Estorno)";
+    case "asaas_card_rejected":
+      return "Asaas (Cartão recusado)";
+    case "auto_pix_30m_expired":
+      return "Expiração automática PIX (30 min)";
+    case "auto_lock_6m_expired":
+      return "Pré-reserva expirada (6 min)";
+    case "auto_lock_replaced":
+      return "Pré-reserva substituída";
+    case "totem_pix_expired":
+      return "Totem (PIX expirado 5 min)";
+    case "totem_pix_replaced":
+      return "Totem (PIX substituído)";
+    case "totem_pix_error":
+      return "Totem (Falha ao gerar PIX)";
+    case "totem_polling_overdue":
+      return "Totem (Cobrança vencida)";
+    case "system_auto_unknown":
+      return "Sistema automático";
+    default:
+      return origin || "Não informada";
+  }
+}
+
+function isCreditTxValue(type: string, amount: number): boolean {
+  return (
+    amount > 0 ||
+    [
+      "credit",
+      "deposit",
+      "recharge",
+      "package_purchase",
+      "admin_bonus",
+      "refund",
+      "transfer_in",
+    ].includes(String(type || "").toLowerCase())
+  );
+}
+
+function parseTransactionMeta(tx: any): ParsedTransactionMeta {
+  const rawDesc = String(tx.description || "").trim();
+  const descLower = rawDesc.toLowerCase();
+  const typeLower = String(tx.type || "")
+    .toLowerCase()
+    .trim();
+  const amount = Number(tx.amount || 0);
+  const credit = isCreditTxValue(typeLower, amount);
+
+  const viaMatch = rawDesc.match(/\[Via:([^\]]+)\]/i);
+  let paymentMethod: "PIX" | "Cartão" | null = null;
+  if (viaMatch) {
+    paymentMethod = viaMatch[1].toUpperCase().includes("PIX")
+      ? "PIX"
+      : "Cartão";
+  } else if (descLower.includes("pix")) {
+    paymentMethod = "PIX";
+  } else if (descLower.includes("cartão") || descLower.includes("cartao")) {
+    paymentMethod = "Cartão";
+  }
+
+  const paidMatch = rawDesc.match(/\[Paid:(\d+(?:\.\d+)?)\]/i);
+  const paidBrl =
+    paidMatch && Number(paidMatch[1]) > 0 ? Number(paidMatch[1]) : null;
+
+  const rateMatch = rawDesc.match(/\[Rate:(\d+(?:\.\d+)?)\]/i);
+  const hourlyRateBrl =
+    rateMatch && Number(rateMatch[1]) > 0 ? Number(rateMatch[1]) : null;
+
+  const asaasMatch = rawDesc.match(/\[Asaas:([^\]]+)\]/i);
+  const asaasPaymentId = asaasMatch ? asaasMatch[1].trim() : null;
+
+  const bookingRefMatch = rawDesc.match(/\[#([a-f0-9]{6,12})\]/i);
+  const bookingRefPrefix = bookingRefMatch
+    ? bookingRefMatch[1].toLowerCase()
+    : null;
+
+  const cleanDescription = rawDesc
+    .replace(/\[Asaas:[^\]]+\]/gi, "")
+    .replace(/\[Paid:[^\]]+\]/gi, "")
+    .replace(/\[Rate:[^\]]+\]/gi, "")
+    .replace(/\[Via:[^\]]+\]/gi, "")
+    .replace(/\[#[a-f0-9]+\]/gi, "")
+    .replace(/\[Admin Manual\]/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s*-\s*$/g, "")
+    .trim();
+
+  let kind: TxCategoryKind = "other";
+  let kindLabel = credit ? "Crédito na Carteira" : "Débito na Carteira";
+  let kindBadgeClass = credit
+    ? "bg-emerald-50 text-emerald-700"
+    : "bg-slate-100 text-slate-700";
+
+  if (typeLower === "refund" || descLower.includes("estorno")) {
+    kind = "refund";
+    kindLabel = "Estorno de Cancelamento";
+    kindBadgeClass = "bg-blue-50 text-blue-700";
+  } else if (typeLower === "transfer_in") {
+    kind = "gift_in";
+    kindLabel = "Fusion Gift Recebido";
+    kindBadgeClass = "bg-amber-50 text-amber-800";
+  } else if (typeLower === "transfer_out") {
+    kind = "gift_out";
+    kindLabel = "Fusion Gift Enviado";
+    kindBadgeClass = "bg-amber-50 text-amber-800";
+  } else if (
+    typeLower === "admin_bonus" ||
+    typeLower === "admin_manual" ||
+    descLower.includes("admin manual") ||
+    descLower.includes("bônus admin") ||
+    descLower.includes("ajuste admin") ||
+    descLower.includes("cortesia")
+  ) {
+    kind = "admin_manual";
+    kindLabel = credit ? "Cortesia / Crédito Admin" : "Ajuste Admin";
+    kindBadgeClass = "bg-purple-50 text-purple-700";
+  } else if (
+    typeLower === "package_purchase" ||
+    descLower.includes("assinatura") ||
+    descLower.includes("fusion pass") ||
+    Boolean(asaasPaymentId)
+  ) {
+    kind = "subscription";
+    kindLabel = "Assinatura Fusion Pass+";
+    kindBadgeClass = "bg-emerald-50 text-emerald-700";
+  } else if (descLower.includes("extensão") || descLower.includes("extensao")) {
+    kind = "extension";
+    kindLabel = "Extensão de Sessão";
+    kindBadgeClass = "bg-orange-50 text-[#BF4B24]";
+  } else if (
+    !credit ||
+    typeLower === "booking" ||
+    typeLower === "usage" ||
+    descLower.includes("reserva")
+  ) {
+    kind = "usage";
+    kindLabel = "Uso em Reserva";
+    kindBadgeClass = "bg-orange-50 text-[#BF4B24]";
+  }
+
+  return {
+    kind,
+    kindLabel,
+    kindBadgeClass,
+    cleanDescription:
+      cleanDescription || (credit ? "Entrada de créditos" : "Uso em reserva"),
+    paymentMethod,
+    paidBrl,
+    hourlyRateBrl,
+    asaasPaymentId,
+    bookingRefPrefix,
+    tierLabel: formatTierDisplay(tx.tier),
+    isCreditTx: credit,
+  };
+}
+
 const exportToCSV = (headers: string[], rows: any[][], filename: string) => {
   const csvContent = [
     headers.join(";"),
@@ -110,7 +345,7 @@ const exportToCSV = (headers: string[], rows: any[][], filename: string) => {
 };
 
 export function AdminSpecialistsTab() {
-  const supabase = createClient();
+  const [supabase] = useState(() => createClient());
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
   const [specialists, setSpecialists] = useState<Specialist[]>([]);
@@ -122,12 +357,10 @@ export function AdminSpecialistsTab() {
     null,
   );
 
-  // Dados aprofundados do Dossiê
   const [profileBookings, setProfileBookings] = useState<any[]>([]);
   const [profileTransactions, setProfileTransactions] = useState<any[]>([]);
   const [profileLoading, setProfileLoading] = useState(false);
 
-  // Mapa de tarifas por Tier para cálculo fiel no Dossiê
   const [tierBaseRates, setTierBaseRates] = useState<
     Record<"start" | "vip" | "master", number>
   >({
@@ -136,22 +369,21 @@ export function AdminSpecialistsTab() {
     master: 60,
   });
 
-  // Controles de View do Dossiê
   const [dossierTab, setDossierTab] = useState<"bookings" | "transactions">(
     "bookings",
   );
 
-  // Filtros de Reservas
   const [bookingFilter, setBookingFilter] = useState<
     "all" | "30" | "90" | "custom"
   >("all");
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<string>("all");
   const [customStartDate, setCustomStartDate] = useState("");
   const [customEndDate, setCustomEndDate] = useState("");
 
-  // Filtros de Transações
-  const [txFilter, setTxFilter] = useState<"all" | "in" | "out">("all");
+  const [txFilter, setTxFilter] = useState<"all" | "in" | "out" | "refund">(
+    "all",
+  );
 
-  // Controle do Modal de Adicionar Créditos
   const [creditModalOpen, setCreditModalOpen] = useState(false);
   const [creditAmount, setCreditAmount] = useState("");
   const [creditTier, setCreditTier] = useState<"start" | "vip" | "master">(
@@ -159,9 +391,106 @@ export function AdminSpecialistsTab() {
   );
   const [actionLoading, setActionLoading] = useState(false);
 
+  const loadDossierDataRef = useRef<(specialistId: string) => Promise<void>>(
+    async () => {},
+  );
+
   useEffect(() => {
     fetchSpecialists();
   }, [supabase]);
+
+  const loadDossierData = async (specialistId: string) => {
+    try {
+      const [bRes, tRes] = await Promise.all([
+        supabase
+          .from("bookings")
+          .select(
+            `id, created_at, start_time, end_time, checkin_time, checkout_time, cancelled_at, cancelled_by, cancelled_by_role, cancellation_origin, cancellation_reason, total_cost, agreed_value_brl, status, booking_origin, asaas_payment_id, rooms (name, tier, image_url)`,
+          )
+          .eq("user_id", specialistId)
+          .order("start_time", { ascending: false }),
+        supabase
+          .from("wallet_transactions")
+          .select("*")
+          .eq("user_id", specialistId)
+          .order("created_at", { ascending: false }),
+      ]);
+
+      const rawBookings = bRes.data || [];
+      const cancellerIds = Array.from(
+        new Set(rawBookings.map((b: any) => b.cancelled_by).filter(Boolean)),
+      );
+
+      let cancellerNameMap = new Map<string, string>();
+      if (cancellerIds.length > 0) {
+        const { data: cancellers } = await supabase
+          .from("profiles")
+          .select("id, full_name")
+          .in("id", cancellerIds);
+        cancellerNameMap = new Map(
+          (cancellers || []).map((c: any) => [c.id, c.full_name || ""]),
+        );
+      }
+
+      const enrichedBookings = rawBookings.map((b: any) => ({
+        ...b,
+        cancelled_by_name: b.cancelled_by
+          ? cancellerNameMap.get(b.cancelled_by) || null
+          : null,
+      }));
+
+      setProfileBookings(enrichedBookings);
+      if (tRes.data) setProfileTransactions(tRes.data);
+    } catch (err) {
+      console.error("Erro ao carregar dossiê:", err);
+    }
+  };
+
+  loadDossierDataRef.current = loadDossierData;
+
+  useEffect(() => {
+    if (!selectedProfile?.id) return;
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const channel = supabase
+      .channel(`admin_specialist_dossier_${selectedProfile.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "bookings",
+          filter: `user_id=eq.${selectedProfile.id}`,
+        },
+        () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            loadDossierDataRef.current(selectedProfile.id);
+          }, 500);
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "wallet_transactions",
+          filter: `user_id=eq.${selectedProfile.id}`,
+        },
+        () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            loadDossierDataRef.current(selectedProfile.id);
+          }, 500);
+        },
+      )
+      .subscribe();
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      supabase.removeChannel(channel);
+    };
+  }, [supabase, selectedProfile?.id]);
 
   const fetchSpecialists = async () => {
     setLoading(true);
@@ -179,7 +508,10 @@ export function AdminSpecialistsTab() {
             ),
           supabase
             .from("wallet_transactions")
-            .select("user_id, amount, expires_at, tier"),
+            .select(
+              "id, user_id, amount, type, description, tier, created_at, expires_at",
+            )
+            .order("created_at", { ascending: true }),
           supabase.from("packages").select("tier, hours, price"),
           supabase.from("rooms").select("id, tier"),
         ]);
@@ -198,7 +530,6 @@ export function AdminSpecialistsTab() {
         rooms.map((r: any) => [r.id, normalizeTier(r.tier)]),
       );
 
-      // Calcula a tarifa base de cada Tier a partir da tabela `packages`
       const computedTierRates: Record<"start" | "vip" | "master", number> = {
         start: 33.38,
         vip: 41.13,
@@ -210,7 +541,6 @@ export function AdminSpecialistsTab() {
           (p: any) => normalizeTier(p.tier) === t && Number(p.price) > 0,
         );
         if (tierPkgs.length > 0) {
-          // Prioriza pacote de 8h ou o menor pacote ativo da categoria
           const pkg8 =
             tierPkgs.find((p: any) => Number(p.hours) === 8) || tierPkgs[0];
           const h = Math.max(1, Number(pkg8.hours) || 1);
@@ -220,14 +550,18 @@ export function AdminSpecialistsTab() {
       });
       setTierBaseRates(computedTierRates);
 
-      const now = new Date();
+      const txByUserMap = new Map<string, any[]>();
+      transactions.forEach((tx: any) => {
+        const list = txByUserMap.get(tx.user_id) || [];
+        list.push(tx);
+        txByUserMap.set(tx.user_id, list);
+      });
 
       const processedData: Specialist[] = profiles.map((p: any) => {
         const userBookings = bookings.filter((b: any) => b.user_id === p.id);
 
-        // Considera concluídas e confirmadas para o LTV real do profissional
-        const validBookings = userBookings.filter(
-          (b: any) => b.status === "completed" || b.status === "confirmed",
+        const validBookings = userBookings.filter((b: any) =>
+          ACTIVE_FINANCIAL_STATUSES.includes(b.status),
         );
 
         const ltv = validBookings.reduce((acc: number, curr: any) => {
@@ -249,6 +583,10 @@ export function AdminSpecialistsTab() {
         const bookingsCount = validBookings.length;
         const canceledCount = userBookings.filter(
           (b: any) => b.status === "cancelled",
+        ).length;
+        const unpaidCount = userBookings.filter(
+          (b: any) =>
+            b.status === "payment_expired" || b.status === "payment_failed",
         ).length;
 
         const lastBooking = [...validBookings].sort(
@@ -283,24 +621,8 @@ export function AdminSpecialistsTab() {
           if (rawSpecialty.toLowerCase().includes("nutri")) council = "CRN";
         }
 
-        const userTransactions = transactions.filter(
-          (t: any) => t.user_id === p.id,
-        );
-        let startBal = 0,
-          vipBal = 0,
-          masterBal = 0;
-
-        userTransactions.forEach((tx: any) => {
-          const amt = Number(tx.amount);
-          if (amt > 0 && tx.expires_at && new Date(tx.expires_at) < now) return;
-
-          const normT = normalizeTier(tx.tier);
-          if (normT === "master") masterBal += amt;
-          else if (normT === "vip") vipBal += amt;
-          else startBal += amt;
-        });
-
-        const validCredits = Math.max(0, startBal + vipBal + masterBal);
+        const userTransactions = txByUserMap.get(p.id) || [];
+        const fifo = computeWalletBalancesFIFO(userTransactions);
         const plan = p.subscription_plan || "Básico (Start)";
 
         const fullAddress = p.address_street
@@ -325,14 +647,15 @@ export function AdminSpecialistsTab() {
           ltv,
           bookingsCount,
           canceledCount,
+          unpaidCount,
           lastBookingDate: lastBooking ? lastBooking.start_time : null,
           tier,
           status: "active",
-          walletBalance: validCredits,
+          walletBalance: fifo.total,
           walletBalances: {
-            start: Math.max(0, startBal),
-            vip: Math.max(0, vipBal),
-            master: Math.max(0, masterBal),
+            start: fifo.start,
+            vip: fifo.vip,
+            master: fifo.master,
           },
           plan,
         };
@@ -343,9 +666,6 @@ export function AdminSpecialistsTab() {
       );
       setSpecialists(finalList);
 
-      // =========================================================================
-      // REDIRECIONAMENTO DIRETO DA ABA DE AGENDAMENTOS PARA O DOSSIÊ DO MÉDICO
-      // =========================================================================
       try {
         const targetId = sessionStorage.getItem(
           "fusion_admin_selected_specialist_id",
@@ -387,28 +707,10 @@ export function AdminSpecialistsTab() {
     setProfileLoading(true);
     setDossierTab("bookings");
     setBookingFilter("all");
+    setBookingStatusFilter("all");
     setTxFilter("all");
 
-    try {
-      const { data: bData } = await supabase
-        .from("bookings")
-        .select(
-          `id, start_time, end_time, total_cost, agreed_value_brl, status, rooms (name, tier, image_url)`,
-        )
-        .eq("user_id", specialist.id)
-        .order("start_time", { ascending: false });
-
-      if (bData) setProfileBookings(bData);
-
-      const { data: tData } = await supabase
-        .from("wallet_transactions")
-        .select("*")
-        .eq("user_id", specialist.id)
-        .order("created_at", { ascending: false });
-
-      if (tData) setProfileTransactions(tData);
-    } catch (err) {}
-
+    await loadDossierData(specialist.id);
     setProfileLoading(false);
   };
 
@@ -435,49 +737,40 @@ export function AdminSpecialistsTab() {
           tier: creditTier,
           description:
             hours > 0
-              ? `Bônus Admin: ${creditTier.toUpperCase()} (+${hours}h)`
-              : `Ajuste Admin: ${creditTier.toUpperCase()} (${hours}h)`,
+              ? `[Admin Manual] Bônus Admin: ${formatTierDisplay(creditTier)} (+${hours}h)`
+              : `[Admin Manual] Ajuste Admin: ${formatTierDisplay(creditTier)} (${hours}h)`,
           expires_at: hours > 0 ? expiresAt.toISOString() : null,
         });
 
       if (txError) throw txError;
-
-      const novoSaldoTotal = Math.max(0, selectedProfile.walletBalance + hours);
-      const novoWalletBalances = { ...selectedProfile.walletBalances };
-      if (creditTier === "start")
-        novoWalletBalances.start = Math.max(
-          0,
-          novoWalletBalances.start + hours,
-        );
-      else if (creditTier === "vip")
-        novoWalletBalances.vip = Math.max(0, novoWalletBalances.vip + hours);
-      else if (creditTier === "master")
-        novoWalletBalances.master = Math.max(
-          0,
-          novoWalletBalances.master + hours,
-        );
-
-      const updatedProfile = {
-        ...selectedProfile,
-        walletBalance: novoSaldoTotal,
-        walletBalances: novoWalletBalances,
-      };
-
-      setSelectedProfile(updatedProfile);
-      setSpecialists((prev) =>
-        prev.map((s) => (s.id === updatedProfile.id ? updatedProfile : s)),
-      );
 
       const { data: tData } = await supabase
         .from("wallet_transactions")
         .select("*")
         .eq("user_id", selectedProfile.id)
         .order("created_at", { ascending: false });
-      if (tData) setProfileTransactions(tData);
+
+      if (tData) {
+        setProfileTransactions(tData);
+        const fifo = computeWalletBalancesFIFO([...tData].reverse());
+        const updatedProfile = {
+          ...selectedProfile,
+          walletBalance: fifo.total,
+          walletBalances: {
+            start: fifo.start,
+            vip: fifo.vip,
+            master: fifo.master,
+          },
+        };
+        setSelectedProfile(updatedProfile);
+        setSpecialists((prev) =>
+          prev.map((s) => (s.id === updatedProfile.id ? updatedProfile : s)),
+        );
+      }
 
       toast({
         title: "Créditos Injetados com Sucesso!",
-        description: `${hours} Horas (${creditTier.toUpperCase()}) aplicadas na carteira de ${selectedProfile.full_name}.`,
+        description: `${hours} Horas (${formatTierDisplay(creditTier)}) aplicadas na carteira de ${selectedProfile.full_name}.`,
       });
 
       setCreditModalOpen(false);
@@ -506,13 +799,157 @@ export function AdminSpecialistsTab() {
     return slotUnits * tierBaseRates[rTier];
   };
 
+  const getBookingStatusBadge = (status: string) => {
+    switch (status) {
+      case "confirmed":
+        return (
+          <Badge className="bg-emerald-50 text-emerald-700 border-0 font-bold text-[10px]">
+            Confirmada
+          </Badge>
+        );
+      case "in_progress":
+        return (
+          <Badge className="bg-blue-600 text-white border-0 font-bold text-[10px] inline-flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+            Em andamento
+          </Badge>
+        );
+      case "completed":
+        return (
+          <Badge className="bg-slate-100 text-slate-700 border-0 font-bold text-[10px]">
+            Concluída
+          </Badge>
+        );
+      case "pending_payment":
+        return (
+          <Badge className="bg-amber-50 text-amber-800 border-0 font-bold text-[10px]">
+            Pagamento pendente
+          </Badge>
+        );
+      case "payment_expired":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-bold text-[10px]">
+            Pagamento não efetuado
+          </Badge>
+        );
+      case "payment_failed":
+        return (
+          <Badge className="bg-rose-50 text-rose-700 border-0 font-bold text-[10px]">
+            Pagamento recusado
+          </Badge>
+        );
+      case "cancelled":
+        return (
+          <Badge className="bg-red-50 text-red-700 border-0 font-bold text-[10px]">
+            Cancelada
+          </Badge>
+        );
+      case "no_show":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-bold text-[10px]">
+            Não compareceu
+          </Badge>
+        );
+      default:
+        return (
+          <Badge variant="outline" className="text-[10px]">
+            {status}
+          </Badge>
+        );
+    }
+  };
+
+  const findLinkedBookingForTx = (
+    tx: any,
+    meta: ParsedTransactionMeta,
+  ): any | null => {
+    if (profileBookings.length === 0) return null;
+
+    if (meta.bookingRefPrefix) {
+      const exact = profileBookings.find((b) =>
+        String(b.id || "")
+          .toLowerCase()
+          .startsWith(meta.bookingRefPrefix!),
+      );
+      if (exact) return exact;
+    }
+
+    if (
+      meta.kind !== "usage" &&
+      meta.kind !== "refund" &&
+      meta.kind !== "extension"
+    ) {
+      return null;
+    }
+
+    const txMs = tx.created_at ? new Date(tx.created_at).getTime() : 0;
+    if (!txMs) return null;
+    const descLower = String(tx.description || "").toLowerCase();
+
+    if (meta.kind === "refund") {
+      const matchCancelled = profileBookings.find((b) => {
+        if (b.status !== "cancelled") return false;
+        const roomName = String(b.rooms?.name || "").toLowerCase();
+        if (!roomName || !descLower.includes(roomName)) return false;
+        if (b.cancelled_at) {
+          return (
+            Math.abs(new Date(b.cancelled_at).getTime() - txMs) <= 3 * 60 * 1000
+          );
+        }
+        return false;
+      });
+      if (matchCancelled) return matchCancelled;
+    }
+
+    return (
+      profileBookings.find((b) => {
+        const roomName = String(b.rooms?.name || "").toLowerCase();
+        if (!roomName || !descLower.includes(roomName) || !b.created_at)
+          return false;
+        return (
+          Math.abs(new Date(b.created_at).getTime() - txMs) <= 3 * 60 * 1000
+        );
+      }) || null
+    );
+  };
+
+  const renderTxIcon = (meta: ParsedTransactionMeta) => {
+    switch (meta.kind) {
+      case "subscription":
+        return <Sparkles className="w-4 h-4 text-emerald-600" />;
+      case "refund":
+        return <RotateCcw className="w-4 h-4 text-blue-600" />;
+      case "gift_in":
+      case "gift_out":
+        return <Gift className="w-4 h-4 text-amber-600" />;
+      case "admin_manual":
+        return <Crown className="w-4 h-4 text-purple-600" />;
+      case "usage":
+      case "extension":
+        return <ArrowUpRight className="w-4 h-4 text-[#BF4B24]" />;
+      default:
+        return meta.isCreditTx ? (
+          <ArrowDownRight className="w-4 h-4 text-emerald-600" />
+        ) : (
+          <ArrowUpRight className="w-4 h-4 text-slate-500" />
+        );
+    }
+  };
+
   const exportBookings = (dataToExport: any[]) => {
     const headers = [
       "ID Reserva",
       "Sala",
       "Categoria",
+      "Reservada Em",
       "Data/Período",
+      "Check-in",
+      "Check-out",
       "Status",
+      "Cancelada/Expirada Em",
+      "Responsável Cancelamento",
+      "Origem Cancelamento",
+      "Motivo Cancelamento",
       "Custo (CR)",
       "Equivalente (R$)",
     ];
@@ -525,9 +962,26 @@ export function AdminSpecialistsTab() {
       return [
         b.id,
         b.rooms?.name || "Desconhecida",
-        b.rooms?.tier || "Basic",
-        `${format(parseISO(b.start_time), "dd/MM/yyyy")} (${format(parseISO(b.start_time), "HH:mm")} às ${format(parseISO(b.end_time), "HH:mm")})`,
+        formatTierDisplay(b.rooms?.tier),
+        formatSafeDateTime(b.created_at, "dd/MM/yyyy HH:mm:ss"),
+        `${formatSafeDateTime(b.start_time, "dd/MM/yyyy")} (${formatSafeDateTime(b.start_time, "HH:mm")} às ${formatSafeDateTime(b.end_time, "HH:mm")})`,
+        b.checkin_time
+          ? formatSafeDateTime(b.checkin_time, "dd/MM/yyyy HH:mm")
+          : "",
+        b.checkout_time
+          ? formatSafeDateTime(b.checkout_time, "dd/MM/yyyy HH:mm")
+          : "",
         b.status,
+        b.cancelled_at
+          ? formatSafeDateTime(b.cancelled_at, "dd/MM/yyyy HH:mm:ss")
+          : "",
+        b.cancelled_by_role
+          ? formatCancellationActor(b.cancelled_by_role, b.cancelled_by_name)
+          : "",
+        b.cancellation_origin
+          ? formatCancellationOrigin(b.cancellation_origin)
+          : "",
+        b.cancellation_reason || "",
         slotUnits,
         valBrl.toFixed(2).replace(".", ","),
       ];
@@ -542,25 +996,35 @@ export function AdminSpecialistsTab() {
   const exportTransactions = (dataToExport: any[]) => {
     const headers = [
       "ID Transação",
-      "Data",
+      "Data e Hora",
+      "Tipo",
       "Descrição",
-      "Tipo (Fluxo)",
+      "Fluxo",
       "Categoria",
       "Valor (CR)",
+      "Método",
+      "Valor Pago (R$)",
+      "Tarifa/h (R$)",
+      "Validade",
+      "Ref. Asaas",
     ];
     const rows = dataToExport.map((tx) => {
-      const isCredit =
-        tx.amount > 0 ||
-        ["credit", "deposit", "recharge", "admin_bonus", "refund"].includes(
-          tx.type,
-        );
+      const meta = parseTransactionMeta(tx);
       return [
         tx.id,
-        format(parseISO(tx.created_at), "dd/MM/yyyy HH:mm"),
-        tx.description || (isCredit ? "Entrada de Créditos" : "Uso em Reserva"),
-        isCredit ? "Entrada" : "Saída",
-        tx.tier || "Basic",
+        formatSafeDateTime(tx.created_at, "dd/MM/yyyy HH:mm:ss"),
+        meta.kindLabel,
+        meta.cleanDescription,
+        meta.isCreditTx ? "Entrada" : "Saída",
+        meta.tierLabel,
         tx.amount,
+        meta.paymentMethod || "",
+        meta.paidBrl !== null ? meta.paidBrl.toFixed(2).replace(".", ",") : "",
+        meta.hourlyRateBrl !== null
+          ? meta.hourlyRateBrl.toFixed(2).replace(".", ",")
+          : "",
+        tx.expires_at ? formatSafeDateTime(tx.expires_at, "dd/MM/yyyy") : "",
+        meta.asaasPaymentId || "",
       ];
     });
     exportToCSV(
@@ -630,16 +1094,14 @@ export function AdminSpecialistsTab() {
     );
 
   if (selectedProfile) {
-    const isCredit = (type: string, amount: number) => {
-      return (
-        amount > 0 ||
-        ["credit", "deposit", "recharge", "admin_bonus", "refund"].includes(
-          type,
-        )
-      );
-    };
+    const inProgressCount = profileBookings.filter(
+      (b) => b.status === "in_progress",
+    ).length;
 
     const filteredBookings = profileBookings.filter((b) => {
+      if (bookingStatusFilter !== "all" && b.status !== bookingStatusFilter) {
+        return false;
+      }
       const bDate = new Date(b.start_time);
       if (bookingFilter === "30")
         return differenceInDays(new Date(), bDate) <= 30;
@@ -658,9 +1120,10 @@ export function AdminSpecialistsTab() {
     });
 
     const filteredTransactions = profileTransactions.filter((tx) => {
-      const credit = isCredit(tx.type, Number(tx.amount));
-      if (txFilter === "in") return credit;
-      if (txFilter === "out") return !credit;
+      const meta = parseTransactionMeta(tx);
+      if (txFilter === "in") return meta.isCreditTx;
+      if (txFilter === "out") return !meta.isCreditTx;
+      if (txFilter === "refund") return meta.kind === "refund";
       return true;
     });
 
@@ -668,11 +1131,11 @@ export function AdminSpecialistsTab() {
       selectedProfile.bookingsCount > 0
         ? selectedProfile.ltv / selectedProfile.bookingsCount
         : 0;
+    const cancelDenominator =
+      selectedProfile.bookingsCount + selectedProfile.canceledCount;
     const cancelRate =
-      selectedProfile.bookingsCount > 0
-        ? (selectedProfile.canceledCount /
-            (selectedProfile.bookingsCount + selectedProfile.canceledCount)) *
-          100
+      cancelDenominator > 0
+        ? (selectedProfile.canceledCount / cancelDenominator) * 100
         : 0;
 
     return (
@@ -686,7 +1149,7 @@ export function AdminSpecialistsTab() {
               <ChevronLeft className="w-6 h-6" />
             </button>
             <div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-2xl font-black text-slate-900 leading-none">
                   Dossiê do Especialista
                 </h2>
@@ -697,6 +1160,12 @@ export function AdminSpecialistsTab() {
                 ) : (
                   <Badge className="bg-red-100 text-red-800 border-0 font-bold uppercase tracking-wider text-[10px]">
                     <Ban className="w-3 h-3 mr-1" /> Bloqueado
+                  </Badge>
+                )}
+                {inProgressCount > 0 && (
+                  <Badge className="bg-blue-600 text-white border-0 font-bold text-[10px] inline-flex items-center gap-1.5">
+                    <Activity className="w-3 h-3 animate-pulse" />
+                    Em atendimento agora ({inProgressCount})
                   </Badge>
                 )}
               </div>
@@ -781,10 +1250,9 @@ export function AdminSpecialistsTab() {
                     <CalendarClock className="w-3 h-3" /> Cadastro
                   </span>
                   <span className="text-sm font-bold text-slate-700">
-                    {format(
-                      parseISO(selectedProfile.created_at),
+                    {formatSafeDateTime(
+                      selectedProfile.created_at,
                       "dd/MM/yyyy",
-                      { locale: ptBR },
                     )}
                   </span>
                 </div>
@@ -811,7 +1279,7 @@ export function AdminSpecialistsTab() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-6 tabular-nums">
             <div className="bg-[#BF4B24] rounded-3xl p-6 text-white shadow-lg relative overflow-hidden group md:col-span-6 lg:col-span-5">
               <div className="absolute top-0 right-0 w-32 h-32 bg-white/10 rounded-full blur-2xl transition-transform group-hover:scale-150"></div>
               <div className="relative z-10 flex flex-col justify-between h-full gap-6">
@@ -832,15 +1300,15 @@ export function AdminSpecialistsTab() {
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge className="bg-white/20 text-white border-0 flex items-center gap-1 px-2.5 py-1 text-[10px] shadow-sm">
                       <Shield className="w-3 h-3" /> Basic:{" "}
-                      {selectedProfile.walletBalances.start}
+                      {selectedProfile.walletBalances.start}h
                     </Badge>
                     <Badge className="bg-white/20 text-white border-0 flex items-center gap-1 px-2.5 py-1 text-[10px] shadow-sm">
                       <Star className="w-3 h-3 text-purple-200" /> VIP:{" "}
-                      {selectedProfile.walletBalances.vip}
+                      {selectedProfile.walletBalances.vip}h
                     </Badge>
                     <Badge className="bg-white/20 text-white border-0 flex items-center gap-1 px-2.5 py-1 text-[10px] shadow-sm">
-                      <Crown className="w-3 h-3 text-amber-200" /> Master:{" "}
-                      {selectedProfile.walletBalances.master}
+                      <Crown className="w-3 h-3 text-amber-200" /> Premium:{" "}
+                      {selectedProfile.walletBalances.master}h
                     </Badge>
                   </div>
                 </div>
@@ -878,19 +1346,22 @@ export function AdminSpecialistsTab() {
                   {selectedProfile.bookingsCount}
                 </h3>
                 <p className="text-xs font-medium text-slate-500 mt-1">
-                  Ticket Médio: R$ {averageTicket.toFixed(2)}
+                  Ticket Médio: R$ {averageTicket.toFixed(2).replace(".", ",")}
                 </p>
               </div>
 
               <div className="flex flex-col justify-center bg-slate-50 rounded-2xl p-5 border border-slate-100">
                 <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                  Taxa de Cancelamento
+                  Taxa de Cancelamento Real
                 </p>
                 <h3 className="text-2xl font-black text-slate-900">
                   {cancelRate.toFixed(1)}%
                 </h3>
                 <p className="text-xs font-medium text-slate-500 mt-1">
-                  {selectedProfile.canceledCount} reservas canceladas
+                  {selectedProfile.canceledCount} cancelada(s)
+                  {selectedProfile.unpaidCount > 0
+                    ? ` • ${selectedProfile.unpaidCount} pag. não efetuado(s)`
+                    : ""}
                 </p>
               </div>
             </div>
@@ -902,13 +1373,13 @@ export function AdminSpecialistsTab() {
                 onClick={() => setDossierTab("bookings")}
                 className={`flex-1 py-4 text-sm font-bold transition-all border-b-2 ${dossierTab === "bookings" ? "border-[#BF4B24] text-[#BF4B24] bg-orange-50/30" : "border-transparent text-slate-500 hover:bg-slate-50"}`}
               >
-                Histórico de Reservas
+                Histórico de Reservas ({profileBookings.length})
               </button>
               <button
                 onClick={() => setDossierTab("transactions")}
                 className={`flex-1 py-4 text-sm font-bold transition-all border-b-2 ${dossierTab === "transactions" ? "border-[#BF4B24] text-[#BF4B24] bg-orange-50/30" : "border-transparent text-slate-500 hover:bg-slate-50"}`}
               >
-                Extrato Financeiro (CR)
+                Extrato Financeiro ({profileTransactions.length})
               </button>
             </div>
 
@@ -925,6 +1396,25 @@ export function AdminSpecialistsTab() {
                   </h3>
 
                   <div className="flex flex-wrap items-center gap-3">
+                    <select
+                      value={bookingStatusFilter}
+                      onChange={(e) => setBookingStatusFilter(e.target.value)}
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-bold text-slate-700 outline-none"
+                    >
+                      <option value="all">Todos os status</option>
+                      <option value="confirmed">Confirmadas</option>
+                      <option value="in_progress">Em andamento</option>
+                      <option value="completed">Concluídas</option>
+                      <option value="pending_payment">
+                        Pagamento pendente
+                      </option>
+                      <option value="payment_expired">
+                        Pagamento não efetuado
+                      </option>
+                      <option value="payment_failed">Pagamento recusado</option>
+                      <option value="cancelled">Canceladas</option>
+                    </select>
+
                     <select
                       value={bookingFilter}
                       onChange={(e) => setBookingFilter(e.target.value as any)}
@@ -973,53 +1463,131 @@ export function AdminSpecialistsTab() {
                     </p>
                   </div>
                 ) : (
-                  <div className="space-y-4 max-h-[500px] overflow-y-auto pr-2">
+                  <div className="space-y-3 max-h-[560px] overflow-y-auto pr-2 tabular-nums">
                     {filteredBookings.map((b) => {
                       const slotUnits =
                         b.start_time && b.end_time
                           ? calculateSlotUnits(b.start_time, b.end_time)
                           : 1;
                       const valBrl = resolveBookingBrlValue(b);
+                      const isInactive = INACTIVE_STATUSES.includes(b.status);
 
                       return (
                         <div
                           key={b.id}
-                          className="flex items-center justify-between p-4 rounded-2xl border border-slate-100 hover:border-slate-200 hover:bg-slate-50 transition-colors"
+                          className={`p-4 rounded-2xl border transition-colors ${
+                            b.status === "in_progress"
+                              ? "border-blue-300 bg-blue-50/30"
+                              : "border-slate-100 hover:border-slate-200 hover:bg-slate-50/60"
+                          }`}
                         >
-                          <div className="flex items-center gap-4">
-                            <div className="w-12 h-12 rounded-xl bg-slate-200 overflow-hidden shrink-0">
-                              <img
-                                src={b.rooms?.image_url || "/placeholder.jpg"}
-                                className="w-full h-full object-cover"
-                              />
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                            <div className="flex items-start gap-4">
+                              <div className="w-12 h-12 rounded-xl bg-slate-200 overflow-hidden shrink-0">
+                                <img
+                                  src={b.rooms?.image_url || "/placeholder.jpg"}
+                                  alt={b.rooms?.name || "Sala"}
+                                  className="w-full h-full object-cover"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="font-bold text-slate-900">
+                                    {b.rooms?.name || "Sala Removida"}
+                                  </p>
+                                  <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded">
+                                    {formatTierDisplay(b.rooms?.tier)}
+                                  </span>
+                                </div>
+
+                                <p className="text-xs font-bold text-slate-700 mt-1">
+                                  {formatSafeDateTime(
+                                    b.start_time,
+                                    "dd/MM/yyyy",
+                                  )}{" "}
+                                  • {formatSafeDateTime(b.start_time, "HH:mm")}{" "}
+                                  às {formatSafeDateTime(b.end_time, "HH:mm")}
+                                </p>
+
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-medium text-slate-400 mt-1">
+                                  <span className="inline-flex items-center gap-1">
+                                    <Clock className="w-3 h-3" />
+                                    Reservada em{" "}
+                                    {formatSafeDateTime(
+                                      b.created_at,
+                                      "dd/MM/yyyy 'às' HH:mm",
+                                    )}
+                                  </span>
+                                  {b.checkin_time && (
+                                    <span className="inline-flex items-center gap-1 text-blue-700 font-bold">
+                                      <LogIn className="w-3 h-3" />
+                                      Check-in:{" "}
+                                      {formatSafeDateTime(
+                                        b.checkin_time,
+                                        "HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                  {b.checkout_time && (
+                                    <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
+                                      <LogOut className="w-3 h-3" />
+                                      Check-out:{" "}
+                                      {formatSafeDateTime(
+                                        b.checkout_time,
+                                        "HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
-                            <div>
-                              <p className="font-bold text-slate-900">
-                                {b.rooms?.name || "Sala Removida"}
+
+                            <div className="text-left sm:text-right shrink-0">
+                              <p className="font-black text-emerald-600 mb-1">
+                                {slotUnits}h{" "}
+                                <span className="text-xs text-slate-400 font-semibold">
+                                  / R$ {valBrl.toFixed(2).replace(".", ",")}
+                                </span>
                               </p>
-                              <p className="text-xs font-bold text-slate-500 mt-0.5">
-                                {format(parseISO(b.start_time), "dd/MM/yyyy", {
-                                  locale: ptBR,
-                                })}{" "}
-                                • {format(parseISO(b.start_time), "HH:mm")} às{" "}
-                                {format(parseISO(b.end_time), "HH:mm")}
-                              </p>
+                              {getBookingStatusBadge(b.status)}
                             </div>
                           </div>
-                          <div className="text-right">
-                            <p className="font-black text-emerald-600 mb-1">
-                              {slotUnits} CR{" "}
-                              <span className="text-xs text-slate-400 font-medium">
-                                / R$ {valBrl.toFixed(2).replace(".", ",")}
+
+                          {(isInactive || b.cancelled_at) && (
+                            <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-red-900 bg-red-50/70 border border-red-200/70 rounded-xl px-3 py-2">
+                              <span className="font-bold inline-flex items-center gap-1 text-red-700">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                {b.status === "cancelled"
+                                  ? "Cancelamento"
+                                  : "Não efetivado"}
+                                :
                               </span>
-                            </p>
-                            <Badge
-                              variant="outline"
-                              className={`text-[10px] uppercase tracking-widest ${b.status === "cancelled" ? "bg-red-50 text-red-600 border-red-200" : ""}`}
-                            >
-                              {b.status}
-                            </Badge>
-                          </div>
+                              <span>
+                                <strong>
+                                  {formatCancellationActor(
+                                    b.cancelled_by_role,
+                                    b.cancelled_by_name,
+                                  )}
+                                </strong>
+                                {b.cancelled_at
+                                  ? ` em ${formatSafeDateTime(b.cancelled_at, "dd/MM/yyyy 'às' HH:mm:ss")}`
+                                  : ""}
+                              </span>
+                              {b.cancellation_origin && (
+                                <span className="text-red-800/80">
+                                  •{" "}
+                                  {formatCancellationOrigin(
+                                    b.cancellation_origin,
+                                  )}
+                                </span>
+                              )}
+                              {b.cancellation_reason && (
+                                <span className="w-full text-red-900/90 mt-0.5">
+                                  Motivo: {b.cancellation_reason}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1030,21 +1598,20 @@ export function AdminSpecialistsTab() {
               <div className="p-6">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between mb-6 gap-4 border-b border-slate-100 pb-6">
                   <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                    <Receipt className="w-5 h-5 text-[#BF4B24]" /> Movimentações
-                    Financeiras
+                    <Receipt className="w-5 h-5 text-[#BF4B24]" /> Extrato
+                    Detalhado da Carteira
                   </h3>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <select
                       value={txFilter}
                       onChange={(e) => setTxFilter(e.target.value as any)}
                       className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-bold text-slate-700 outline-none"
                     >
                       <option value="all">Todas as Transações</option>
-                      <option value="in">
-                        Apenas Entradas (Injeções/Recargas)
-                      </option>
-                      <option value="out">Apenas Saídas (Usos)</option>
+                      <option value="in">Entradas (Assinaturas/Bônus)</option>
+                      <option value="out">Saídas (Usos em Reservas)</option>
+                      <option value="refund">Apenas Estornos</option>
                     </select>
 
                     <Button
@@ -1066,52 +1633,147 @@ export function AdminSpecialistsTab() {
                     </p>
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100 max-h-[500px] overflow-y-auto pr-2">
+                  <div className="divide-y divide-slate-100 max-h-[560px] overflow-y-auto pr-2 tabular-nums">
                     {filteredTransactions.map((tx) => {
-                      const credit = isCredit(tx.type, Number(tx.amount));
+                      const meta = parseTransactionMeta(tx);
+                      const linkedBooking = findLinkedBookingForTx(tx, meta);
+                      const isExpiredBatch =
+                        meta.isCreditTx &&
+                        Boolean(tx.expires_at) &&
+                        new Date(tx.expires_at) < new Date();
+
                       return (
                         <div
                           key={tx.id}
-                          className="py-4 flex items-center justify-between group"
+                          className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-4"
                         >
-                          <div className="flex items-center gap-4">
+                          <div className="flex items-start gap-3.5 min-w-0 flex-1">
                             <div
-                              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${credit ? "bg-emerald-50 border-emerald-100 text-emerald-600" : "bg-slate-50 border-slate-200 text-slate-600"}`}
+                              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 border ${
+                                meta.isCreditTx
+                                  ? "bg-emerald-50 border-emerald-100"
+                                  : "bg-orange-50/70 border-orange-100"
+                              }`}
                             >
-                              {credit ? (
-                                <ArrowDownRight className="w-5 h-5" />
-                              ) : (
-                                <ArrowUpRight className="w-5 h-5" />
+                              {renderTxIcon(meta)}
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${meta.kindBadgeClass}`}
+                                >
+                                  {meta.kindLabel}
+                                </span>
+                                <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md">
+                                  {meta.tierLabel}
+                                </span>
+                                {meta.paymentMethod && (
+                                  <span className="text-[10px] font-bold bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md inline-flex items-center gap-1">
+                                    {meta.paymentMethod === "PIX" ? (
+                                      <QrCode className="w-2.5 h-2.5 text-[#BF4B24]" />
+                                    ) : (
+                                      <CreditCard className="w-2.5 h-2.5 text-slate-600" />
+                                    )}
+                                    {meta.paymentMethod}
+                                  </span>
+                                )}
+                                {meta.asaasPaymentId && (
+                                  <span className="text-[10px] font-mono bg-slate-50 border border-slate-200 text-slate-500 px-1.5 py-0.5 rounded">
+                                    {meta.asaasPaymentId}
+                                  </span>
+                                )}
+                              </div>
+
+                              <p className="font-bold text-slate-900 text-sm leading-snug">
+                                {meta.cleanDescription}
+                              </p>
+
+                              <p className="text-xs font-semibold text-slate-400 mt-1">
+                                {formatSafeDateTime(
+                                  tx.created_at,
+                                  "dd/MM/yyyy 'às' HH:mm:ss",
+                                )}
+                                {meta.paidBrl !== null
+                                  ? ` • Pago R$ ${meta.paidBrl.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`
+                                  : ""}
+                                {meta.hourlyRateBrl !== null
+                                  ? ` (R$ ${meta.hourlyRateBrl.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}/h)`
+                                  : ""}
+                              </p>
+
+                              {linkedBooking && (
+                                <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                  <span className="font-bold text-slate-800 inline-flex items-center gap-1">
+                                    <Building2 className="w-3 h-3 text-[#BF4B24]" />
+                                    {linkedBooking.rooms?.name || "Sala"}
+                                  </span>
+                                  <span>
+                                    Agenda:{" "}
+                                    {formatSafeDateTime(
+                                      linkedBooking.start_time,
+                                      "dd/MM/yyyy",
+                                    )}{" "}
+                                    (
+                                    {formatSafeDateTime(
+                                      linkedBooking.start_time,
+                                      "HH:mm",
+                                    )}
+                                    –
+                                    {formatSafeDateTime(
+                                      linkedBooking.end_time,
+                                      "HH:mm",
+                                    )}
+                                    )
+                                  </span>
+                                  {linkedBooking.cancelled_at && (
+                                    <span className="text-red-700 font-semibold">
+                                      • Cancelada por{" "}
+                                      {formatCancellationActor(
+                                        linkedBooking.cancelled_by_role,
+                                        linkedBooking.cancelled_by_name,
+                                      )}{" "}
+                                      em{" "}
+                                      {formatSafeDateTime(
+                                        linkedBooking.cancelled_at,
+                                        "dd/MM 'às' HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {meta.isCreditTx && tx.expires_at && (
+                                <span
+                                  className={`mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                    isExpiredBatch
+                                      ? "bg-red-50 text-red-600"
+                                      : "bg-amber-50 text-amber-800"
+                                  }`}
+                                >
+                                  <Clock className="w-3 h-3" />
+                                  {isExpiredBatch
+                                    ? `Expirou em ${formatSafeDateTime(tx.expires_at, "dd/MM/yyyy")}`
+                                    : `Válido até ${formatSafeDateTime(tx.expires_at, "dd/MM/yyyy")}`}
+                                </span>
                               )}
                             </div>
-                            <div>
-                              <p className="font-bold text-slate-900 text-sm">
-                                {tx.description ||
-                                  (credit
-                                    ? "Entrada de Créditos"
-                                    : "Uso em Reserva")}
-                              </p>
-                              <p className="text-xs font-semibold text-slate-400 mt-1">
-                                {format(
-                                  parseISO(tx.created_at),
-                                  "dd/MM/yyyy • HH:mm",
-                                  { locale: ptBR },
-                                )}
-                              </p>
-                            </div>
                           </div>
-                          <div className="text-right">
+
+                          <div className="text-left sm:text-right shrink-0">
                             <p
-                              className={`font-black text-sm ${credit ? "text-emerald-600" : "text-slate-900"}`}
+                              className={`font-black text-base ${
+                                meta.isCreditTx
+                                  ? "text-emerald-600"
+                                  : "text-slate-900"
+                              }`}
                             >
-                              {credit ? "+" : "-"}
+                              {meta.isCreditTx ? "+" : "-"}
                               {Math.abs(Number(tx.amount))} CR
                             </p>
-                            <Badge className="mt-1 border-0 bg-slate-100 text-slate-500 text-[9px] uppercase tracking-widest">
-                              {tx.tier === "start"
-                                ? "Basic"
-                                : tx.tier || "Basic"}
-                            </Badge>
+                            <p className="text-[10px] font-bold text-slate-400">
+                              {meta.isCreditTx ? "Entrada" : "Saída"}
+                            </p>
                           </div>
                         </div>
                       );
@@ -1123,7 +1785,6 @@ export function AdminSpecialistsTab() {
           </div>
         </div>
 
-        {/* MODAL DE ADICIONAR CRÉDITOS */}
         {creditModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm px-4">
             <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 p-6 w-full max-w-md animate-in zoom-in-95">
@@ -1161,7 +1822,7 @@ export function AdminSpecialistsTab() {
                   >
                     <option value="start">Basic (Start)</option>
                     <option value="vip">VIP</option>
-                    <option value="master">Master</option>
+                    <option value="master">Premium (Master)</option>
                   </select>
                 </div>
                 <div>
@@ -1208,9 +1869,6 @@ export function AdminSpecialistsTab() {
     );
   }
 
-  // ========================================================
-  // RENDERIZAÇÃO: LISTAGEM PADRÃO (A TELA PRINCIPAL DA ABA)
-  // ========================================================
   return (
     <div className="p-4 lg:p-8 animate-in fade-in duration-500 w-full pb-32 font-sans">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
@@ -1225,7 +1883,7 @@ export function AdminSpecialistsTab() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8 tabular-nums">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center gap-4">
           <div className="w-12 h-12 rounded-full bg-blue-50 flex items-center justify-center text-blue-600 shrink-0">
             <Users className="w-6 h-6" />
@@ -1301,7 +1959,7 @@ export function AdminSpecialistsTab() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm whitespace-nowrap">
+          <table className="w-full text-left text-sm whitespace-nowrap tabular-nums">
             <thead className="bg-white text-slate-400 font-bold text-[10px] uppercase tracking-wider border-b border-slate-100">
               <tr>
                 <th className="px-6 py-4">Profissional & Contato</th>
@@ -1333,6 +1991,7 @@ export function AdminSpecialistsTab() {
                         <div className="w-10 h-10 rounded-full bg-slate-200 overflow-hidden border border-slate-200 shrink-0">
                           <img
                             src={spec.avatar_url || "/placeholder.jpg"}
+                            alt={spec.full_name}
                             className="w-full h-full object-cover"
                           />
                         </div>

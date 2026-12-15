@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createClient } from "@/utils/supabase/client";
 import {
   Search,
@@ -26,6 +26,10 @@ import {
   Sparkles,
   ExternalLink,
   MessageCircle,
+  Clock,
+  LogIn,
+  LogOut,
+  AlertTriangle,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -34,18 +38,32 @@ import { format, parseISO, differenceInDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { useToast } from "@/hooks/use-toast";
 
+const GATEWAY_FEE_RATE = 0.04;
+const ACTIVE_FINANCIAL_STATUSES = ["confirmed", "in_progress", "completed"];
+const INACTIVE_STATUSES = ["cancelled", "payment_expired", "payment_failed"];
+
 interface PartnerBookingDetail {
   id: string;
   room_id: string;
   room_name: string;
   user_id: string;
   specialist_name: string;
+  created_at: string;
   start_time: string;
   end_time: string;
+  checkin_time: string | null;
+  checkout_time: string | null;
+  cancelled_at: string | null;
+  cancelled_by_role: string | null;
+  cancelled_by_name: string | null;
+  cancellation_origin: string | null;
+  cancellation_reason: string | null;
   status: string;
   is_contract: boolean;
   pricing_label: string;
   gross_brl: number;
+  gateway_fee_brl: number;
+  net_after_gateway_brl: number;
   platform_fee_brl: number;
   cohost_name: string | null;
   cohost_payout_brl: number;
@@ -68,6 +86,7 @@ interface Partner {
   contractsCount: number;
   bookingsCount: number;
   gmv: number;
+  gatewayFeeTotal: number;
   platformFee: number;
   cohostTotal: number;
   partnerNet: number;
@@ -81,15 +100,80 @@ interface Partner {
 
 function normalizeTier(tier?: string | null): "start" | "vip" | "master" {
   const t = (tier || "start").toLowerCase().trim();
-  if (t.includes("master")) return "master";
+  if (t.includes("master") || t.includes("premium")) return "master";
   if (t.includes("vip")) return "vip";
   return "start";
 }
 
 function formatTierLabel(tier: "start" | "vip" | "master"): string {
-  if (tier === "master") return "Master";
+  if (tier === "master") return "Premium";
   if (tier === "vip") return "VIP";
   return "Basic";
+}
+
+function formatSafeDateTime(
+  iso?: string | null,
+  pattern = "dd/MM/yyyy 'às' HH:mm",
+): string {
+  if (!iso) return "—";
+  try {
+    return format(parseISO(iso), pattern, { locale: ptBR });
+  } catch {
+    return "—";
+  }
+}
+
+function formatCancellationActor(
+  role?: string | null,
+  name?: string | null,
+): string {
+  const cleanName = name?.trim() || "";
+  if (role === "admin") return cleanName ? `Admin (${cleanName})` : "Admin";
+  if (role === "specialist")
+    return cleanName ? `Profissional (${cleanName})` : "Próprio usuário";
+  if (role === "host")
+    return cleanName ? `Anfitrião (${cleanName})` : "Anfitrião";
+  if (role === "system") return "Sistema (Automático)";
+  return cleanName || "Não registrado";
+}
+
+function formatCancellationOrigin(origin?: string | null): string {
+  switch (origin) {
+    case "admin_panel":
+      return "Painel Admin";
+    case "specialist_app":
+      return "App do Profissional";
+    case "host_panel":
+      return "Painel do Anfitrião";
+    case "asaas_overdue":
+    case "asaas_polling_overdue":
+      return "Asaas (Cobrança vencida)";
+    case "asaas_deleted":
+    case "asaas_polling_deleted":
+      return "Asaas (Cobrança removida)";
+    case "asaas_refund":
+      return "Asaas (Estorno)";
+    case "asaas_card_rejected":
+      return "Asaas (Cartão recusado)";
+    case "auto_pix_30m_expired":
+      return "Expiração automática PIX (30 min)";
+    case "auto_lock_6m_expired":
+      return "Pré-reserva expirada (6 min)";
+    case "auto_lock_replaced":
+      return "Pré-reserva substituída";
+    case "totem_pix_expired":
+      return "Totem (PIX expirado 5 min)";
+    case "totem_pix_replaced":
+      return "Totem (PIX substituído)";
+    case "totem_pix_error":
+      return "Totem (Falha ao gerar PIX)";
+    case "totem_polling_overdue":
+      return "Totem (Cobrança vencida)";
+    case "system_auto_unknown":
+      return "Sistema automático";
+    default:
+      return origin || "Não informada";
+  }
 }
 
 function extractRoomModalitiesHourlyRate(
@@ -136,7 +220,12 @@ function calculateSlotUnits(startIso: string, endIso: string): number {
   return Math.max(1, Math.round(diffMinutes / 55));
 }
 
-// Motor Sênior de Exportação para Excel (CSV compatível com o Brasil)
+const formatBRL = (val: number) =>
+  val.toLocaleString("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
 const exportToCSV = (headers: string[], rows: any[][], filename: string) => {
   const csvContent = [
     headers.join(";"),
@@ -161,7 +250,7 @@ const exportToCSV = (headers: string[], rows: any[][], filename: string) => {
 };
 
 export function AdminPartnersTab() {
-  const supabase = createClient();
+  const [supabase] = useState(() => createClient());
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
@@ -170,24 +259,47 @@ export function AdminPartnersTab() {
   const [search, setSearch] = useState("");
   const [selectedProfile, setSelectedProfile] = useState<Partner | null>(null);
 
-  // Controles de View do Dossiê
   const [dossierTab, setDossierTab] = useState<
     "bookings" | "rooms" | "contracts"
   >("bookings");
 
-  // Filtros de Reservas no Dossiê
   const [roomFilter, setRoomFilter] = useState<"all" | string>("all");
   const [originFilter, setOriginFilter] = useState<
     "all" | "marketplace" | "contract"
   >("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [bookingFilter, setBookingFilter] = useState<
     "all" | "30" | "90" | "custom"
   >("all");
   const [customStartDate, setCustomStartDate] = useState("");
   const [customEndDate, setCustomEndDate] = useState("");
 
+  const fetchPartnersRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
     fetchPartners();
+  }, [supabase]);
+
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const channel = supabase
+      .channel("admin_partners_bookings_live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "bookings" },
+        () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            fetchPartnersRef.current();
+          }, 600);
+        },
+      )
+      .subscribe();
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      supabase.removeChannel(channel);
+    };
   }, [supabase]);
 
   const fetchPartners = async () => {
@@ -223,10 +335,9 @@ export function AdminPartnersTab() {
           ? supabase
               .from("bookings")
               .select(
-                "id, created_at, start_time, end_time, total_cost, upgrade_fee_amount, status, room_id, user_id, contract_id, booking_origin, agreed_value_brl",
+                "id, created_at, start_time, end_time, checkin_time, checkout_time, cancelled_at, cancelled_by, cancelled_by_role, cancellation_origin, cancellation_reason, total_cost, upgrade_fee_amount, status, room_id, user_id, contract_id, booking_origin, agreed_value_brl",
               )
               .in("room_id", allRoomIds)
-              .in("status", ["confirmed", "completed"])
               .order("start_time", { ascending: false })
           : Promise.resolve({ data: [] as any[], error: null }),
         supabase.from("packages").select("id, tier, hours, price, active"),
@@ -251,15 +362,23 @@ export function AdminPartnersTab() {
       const guestUserIds = [
         ...new Set(allBookings.map((b: any) => b.user_id).filter(Boolean)),
       ];
+      const profileIdsToResolve = [
+        ...new Set(
+          [
+            ...allBookings.map((b: any) => b.user_id),
+            ...allBookings.map((b: any) => b.cancelled_by),
+          ].filter(Boolean),
+        ),
+      ];
       const bookingIds = allBookings.map((b: any) => b.id).filter(Boolean);
 
       const [guestProfilesRes, walletRes, subsRes, couponsRes] =
         await Promise.all([
-          guestUserIds.length > 0
+          profileIdsToResolve.length > 0
             ? supabase
                 .from("profiles")
                 .select("id, full_name")
-                .in("id", guestUserIds)
+                .in("id", profileIdsToResolve)
             : Promise.resolve({ data: [] as any[] }),
           guestUserIds.length > 0
             ? supabase
@@ -284,7 +403,7 @@ export function AdminPartnersTab() {
             : Promise.resolve({ data: [] as any[] }),
         ]);
 
-      const guestNameMap = new Map<string, string>(
+      const resolvedNameMap = new Map<string, string>(
         (guestProfilesRes.data || []).map((g: any) => [
           g.id,
           g.full_name || "Profissional",
@@ -300,16 +419,35 @@ export function AdminPartnersTab() {
       const contractsById = new Map<string, any>(
         contractsData.map((c: any) => [c.id, c]),
       );
-      const activeCohostByRoomId = new Map<string, any>();
+
+      const activeCohostContractsByRoomId = new Map<string, any[]>();
       contractsData.forEach((c: any) => {
         if (
           c.status === "active" &&
           c.contract_type === "monthly_exclusive" &&
           c.allow_sublease
         ) {
-          activeCohostByRoomId.set(c.room_id, c);
+          const list = activeCohostContractsByRoomId.get(c.room_id) || [];
+          list.push(c);
+          activeCohostContractsByRoomId.set(c.room_id, list);
         }
       });
+
+      const findCohostForBookingDate = (
+        roomId: string,
+        bookingStartIso: string,
+      ) => {
+        const list = activeCohostContractsByRoomId.get(roomId) || [];
+        if (list.length === 0) return null;
+        const bDateStr = format(parseISO(bookingStartIso), "yyyy-MM-dd");
+        return (
+          list.find(
+            (c: any) =>
+              (!c.start_date || bDateStr >= c.start_date) &&
+              (!c.end_date || bDateStr <= c.end_date),
+          ) || null
+        );
+      };
 
       const packageRateMap: Record<
         "start" | "vip" | "master",
@@ -396,7 +534,6 @@ export function AdminPartnersTab() {
         return { rate: tierPackages.get(firstH)!, matchedHours: firstH };
       };
 
-      // Função unificada que resolve o financeiro exato de cada reserva do parceiro
       const evaluateBookingDetail = (b: any): PartnerBookingDetail => {
         const room = roomsMap.get(b.room_id);
         const roomTier = normalizeTier(room?.tier);
@@ -404,6 +541,19 @@ export function AdminPartnersTab() {
           b.start_time && b.end_time
             ? calculateSlotUnits(b.start_time, b.end_time)
             : 1;
+
+        const auditFields = {
+          created_at: b.created_at || b.start_time,
+          checkin_time: b.checkin_time || null,
+          checkout_time: b.checkout_time || null,
+          cancelled_at: b.cancelled_at || null,
+          cancelled_by_role: b.cancelled_by_role || null,
+          cancelled_by_name: b.cancelled_by
+            ? resolvedNameMap.get(b.cancelled_by) || null
+            : null,
+          cancellation_origin: b.cancellation_origin || null,
+          cancellation_reason: b.cancellation_reason || null,
+        };
 
         const linkedContract = b.contract_id
           ? contractsById.get(b.contract_id)
@@ -413,15 +563,16 @@ export function AdminPartnersTab() {
           (b.booking_origin && String(b.booking_origin).startsWith("contract")),
         );
 
-        // 1. Reserva de Contrato (Usa a % configurada no contrato)
         if (isContractBooking) {
           const val =
             Number(b.agreed_value_brl) > 0
               ? Number(b.agreed_value_brl)
               : Number(linkedContract?.session_value || 0);
-          const feePct = Number(linkedContract?.platform_fee_pct ?? 15) / 100;
-          const platformFee = val * feePct;
-          const partnerNet = Math.max(0, val - platformFee);
+          const gatewayFee = val * GATEWAY_FEE_RATE;
+          const netAfterGateway = Math.max(0, val - gatewayFee);
+          const feePct = Number(linkedContract?.platform_fee_pct ?? 20) / 100;
+          const platformFee = netAfterGateway * feePct;
+          const partnerNet = Math.max(0, netAfterGateway - platformFee);
 
           const cType = linkedContract?.contract_type || b.booking_origin || "";
           let typeLabel = "Contrato • Alocação Fixa";
@@ -439,14 +590,17 @@ export function AdminPartnersTab() {
             user_id: b.user_id,
             specialist_name:
               linkedContract?.specialist_name ||
-              guestNameMap.get(b.user_id) ||
+              resolvedNameMap.get(b.user_id) ||
               "Locatário de Contrato",
+            ...auditFields,
             start_time: b.start_time,
             end_time: b.end_time,
             status: b.status,
             is_contract: true,
             pricing_label: typeLabel,
             gross_brl: val,
+            gateway_fee_brl: gatewayFee,
+            net_after_gateway_brl: netAfterGateway,
             platform_fee_brl: platformFee,
             cohost_name: null,
             cohost_payout_brl: 0,
@@ -454,32 +608,50 @@ export function AdminPartnersTab() {
           };
         }
 
-        // Verifica se a sala possui Co-Anfitrião ativo para sublocação
-        const roomCohost = activeCohostByRoomId.get(b.room_id);
+        const roomCohost = findCohostForBookingDate(b.room_id, b.start_time);
         const cohostName = roomCohost?.specialist_name || null;
         const cohostSplitPct = roomCohost
           ? Number(roomCohost.cohost_split_pct || 0)
           : 0;
 
-        // 2. Reserva Avulsa: Take Rate Fusion de 20%
         const computeAvulsoSplit = (grossVal: number) => {
-          const platformFee = grossVal * 0.2; // 20% Fusion
-          const netAfterFusion = Math.max(0, grossVal - platformFee); // 80%
+          const gatewayFee = grossVal * GATEWAY_FEE_RATE;
+          const netAfterGateway = Math.max(0, grossVal - gatewayFee);
+          const platformFee = netAfterGateway * 0.2;
+          const netAfterFusion = Math.max(0, netAfterGateway - platformFee);
           const cohostPayout =
             cohostSplitPct > 0 ? netAfterFusion * (cohostSplitPct / 100) : 0;
           const partnerNet = Math.max(0, netAfterFusion - cohostPayout);
-          return { platformFee, cohostPayout, partnerNet };
+          return {
+            gatewayFee,
+            netAfterGateway,
+            platformFee,
+            cohostPayout,
+            partnerNet,
+          };
         };
 
         const rawTotalCost = Number(b.total_cost || 0);
         const upgradeFee = Number(b.upgrade_fee_amount || 0);
         const discount = couponDiscountMap.get(b.id) || 0;
 
-        if (Number(b.agreed_value_brl) > 0 || rawTotalCost >= slotUnits * 20) {
+        const isExplicitWalletOrigin =
+          b.booking_origin && String(b.booking_origin).startsWith("wallet_");
+        const isLegacyWalletOrigin =
+          !b.booking_origin &&
+          Number(b.agreed_value_brl || 0) === 0 &&
+          rawTotalCost > 0 &&
+          rawTotalCost <= slotUnits * 2;
+
+        if (!isExplicitWalletOrigin && !isLegacyWalletOrigin) {
+          const defaultHourly =
+            roomTier === "master" ? 80 : roomTier === "vip" ? 45 : 40;
           const baseVal =
             Number(b.agreed_value_brl) > 0
               ? Number(b.agreed_value_brl)
-              : rawTotalCost;
+              : rawTotalCost >= slotUnits * 20
+                ? rawTotalCost
+                : defaultHourly * slotUnits;
           const grossBrl = Math.max(0, baseVal + upgradeFee - discount);
           const split = computeAvulsoSplit(grossBrl);
 
@@ -489,13 +661,16 @@ export function AdminPartnersTab() {
             room_name: room?.name || "Sala Removida",
             user_id: b.user_id,
             specialist_name:
-              guestNameMap.get(b.user_id) || "Especialista Parceiro",
+              resolvedNameMap.get(b.user_id) || "Especialista Parceiro",
+            ...auditFields,
             start_time: b.start_time,
             end_time: b.end_time,
             status: b.status,
             is_contract: false,
             pricing_label: `${formatTierLabel(roomTier)} • Reserva Direta`,
             gross_brl: grossBrl,
+            gateway_fee_brl: split.gatewayFee,
+            net_after_gateway_brl: split.netAfterGateway,
             platform_fee_brl: split.platformFee,
             cohost_name: cohostName,
             cohost_payout_brl: split.cohostPayout,
@@ -503,7 +678,6 @@ export function AdminPartnersTab() {
           };
         }
 
-        // Reserva via Créditos / Pacotes
         const creditsForThisSlot =
           rawTotalCost > 0 && rawTotalCost <= slotUnits * 2
             ? rawTotalCost
@@ -639,13 +813,16 @@ export function AdminPartnersTab() {
           room_name: room?.name || "Sala Removida",
           user_id: b.user_id,
           specialist_name:
-            guestNameMap.get(b.user_id) || "Especialista Parceiro",
+            resolvedNameMap.get(b.user_id) || "Especialista Parceiro",
+          ...auditFields,
           start_time: b.start_time,
           end_time: b.end_time,
           status: b.status,
           is_contract: false,
           pricing_label: pricingOriginLabel,
           gross_brl: grossBrl,
+          gateway_fee_brl: split.gatewayFee,
+          net_after_gateway_brl: split.netAfterGateway,
           platform_fee_brl: split.platformFee,
           cohost_name: cohostName,
           cohost_payout_brl: split.cohostPayout,
@@ -669,25 +846,32 @@ export function AdminPartnersTab() {
           myRoomIds.includes(b.room_id),
         );
         const detailedBookings = myRawBookings.map(evaluateBookingDetail);
+        const validFinancialBookings = detailedBookings.filter((b) =>
+          ACTIVE_FINANCIAL_STATUSES.includes(b.status),
+        );
 
-        const gmv = detailedBookings.reduce(
+        const gmv = validFinancialBookings.reduce(
           (acc, curr) => acc + curr.gross_brl,
           0,
         );
-        const platformFee = detailedBookings.reduce(
+        const gatewayFeeTotal = validFinancialBookings.reduce(
+          (acc, curr) => acc + curr.gateway_fee_brl,
+          0,
+        );
+        const platformFee = validFinancialBookings.reduce(
           (acc, curr) => acc + curr.platform_fee_brl,
           0,
         );
-        const cohostTotal = detailedBookings.reduce(
+        const cohostTotal = validFinancialBookings.reduce(
           (acc, curr) => acc + curr.cohost_payout_brl,
           0,
         );
-        const partnerNet = detailedBookings.reduce(
+        const partnerNet = validFinancialBookings.reduce(
           (acc, curr) => acc + curr.partner_net_brl,
           0,
         );
 
-        const lastBooking = detailedBookings[0];
+        const lastBooking = validFinancialBookings[0];
 
         let tier: Partner["tier"] = "Start";
         if (gmv >= 20000) tier = "Diamond";
@@ -708,7 +892,7 @@ export function AdminPartnersTab() {
                 : myRooms[0].address_details;
             if (addr.city) defaultCity = addr.city;
             if (addr.state) defaultState = addr.state;
-          } catch (e) {}
+          } catch {}
         }
 
         const isActiveOperation = myRooms.length === 0 || activeRoomsCount > 0;
@@ -729,8 +913,9 @@ export function AdminPartnersTab() {
           roomsCount: myRooms.length,
           activeRoomsCount,
           contractsCount: activeContractsCount,
-          bookingsCount: detailedBookings.length,
+          bookingsCount: validFinancialBookings.length,
           gmv,
+          gatewayFeeTotal,
           platformFee,
           cohostTotal,
           partnerNet,
@@ -746,12 +931,10 @@ export function AdminPartnersTab() {
       const sortedPartners = processedData.sort((a, b) => b.gmv - a.gmv);
       setPartners(sortedPartners);
 
-      if (selectedProfile) {
-        const refreshedSelected = sortedPartners.find(
-          (sp) => sp.id === selectedProfile.id,
-        );
-        if (refreshedSelected) setSelectedProfile(refreshedSelected);
-      }
+      setSelectedProfile((prev) => {
+        if (!prev) return null;
+        return sortedPartners.find((sp) => sp.id === prev.id) || prev;
+      });
     } catch (err: any) {
       toast({
         variant: "destructive",
@@ -763,15 +946,17 @@ export function AdminPartnersTab() {
     }
   };
 
+  fetchPartnersRef.current = fetchPartners;
+
   const handleOpenProfile = (partner: Partner) => {
     setSelectedProfile(partner);
     setDossierTab("bookings");
     setBookingFilter("all");
     setRoomFilter("all");
     setOriginFilter("all");
+    setStatusFilter("all");
   };
 
-  // Suspende ou Reativa todas as salas do parceiro no banco
   const handleTogglePartnerOperation = async (partner: Partner) => {
     if (partner.myRooms.length === 0) return;
     const willActivate = partner.status === "suspended";
@@ -816,16 +1001,84 @@ export function AdminPartnersTab() {
     }
   };
 
-  // Exportação Financeira Real do Repasse
+  const getBookingStatusBadge = (status: string) => {
+    switch (status) {
+      case "confirmed":
+        return (
+          <Badge className="bg-emerald-50 text-emerald-700 border-0 font-bold text-[10px]">
+            Confirmada
+          </Badge>
+        );
+      case "in_progress":
+        return (
+          <Badge className="bg-blue-600 text-white border-0 font-bold text-[10px] inline-flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+            Em andamento
+          </Badge>
+        );
+      case "completed":
+        return (
+          <Badge className="bg-slate-100 text-slate-700 border-0 font-bold text-[10px]">
+            Concluída
+          </Badge>
+        );
+      case "pending_payment":
+        return (
+          <Badge className="bg-amber-50 text-amber-800 border-0 font-bold text-[10px]">
+            Pagamento pendente
+          </Badge>
+        );
+      case "payment_expired":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-bold text-[10px]">
+            Pagamento não efetuado
+          </Badge>
+        );
+      case "payment_failed":
+        return (
+          <Badge className="bg-rose-50 text-rose-700 border-0 font-bold text-[10px]">
+            Pagamento recusado
+          </Badge>
+        );
+      case "cancelled":
+        return (
+          <Badge className="bg-red-50 text-red-700 border-0 font-bold text-[10px]">
+            Cancelada
+          </Badge>
+        );
+      case "no_show":
+        return (
+          <Badge className="bg-slate-200 text-slate-700 border-0 font-bold text-[10px]">
+            Não compareceu
+          </Badge>
+        );
+      default:
+        return (
+          <Badge variant="outline" className="text-[10px]">
+            {status}
+          </Badge>
+        );
+    }
+  };
+
   const exportBookings = (dataToExport: PartnerBookingDetail[]) => {
     const headers = [
       "ID Reserva",
       "Sala",
       "Origem / Modalidade",
       "Locatário",
+      "Reservada Em",
       "Data/Período",
+      "Check-in",
+      "Check-out",
       "Status",
+      "Cancelada/Expirada Em",
+      "Responsável Cancelamento",
+      "Origem Cancelamento",
+      "Motivo Cancelamento",
       "Valor Bruto (R$)",
+      "Taxa Gateway 4% (R$)",
+      "Base Pós-Gateway (R$)",
       "Taxa Fusion (R$)",
       "Split Co-Anfitrião (R$)",
       "Repasse Líquido Parceiro (R$)",
@@ -835,9 +1088,28 @@ export function AdminPartnersTab() {
       b.room_name,
       b.pricing_label,
       b.specialist_name,
-      `${format(parseISO(b.start_time), "dd/MM/yyyy")} (${format(parseISO(b.start_time), "HH:mm")} às ${format(parseISO(b.end_time), "HH:mm")})`,
+      formatSafeDateTime(b.created_at, "dd/MM/yyyy HH:mm:ss"),
+      `${formatSafeDateTime(b.start_time, "dd/MM/yyyy")} (${formatSafeDateTime(b.start_time, "HH:mm")} às ${formatSafeDateTime(b.end_time, "HH:mm")})`,
+      b.checkin_time
+        ? formatSafeDateTime(b.checkin_time, "dd/MM/yyyy HH:mm")
+        : "",
+      b.checkout_time
+        ? formatSafeDateTime(b.checkout_time, "dd/MM/yyyy HH:mm")
+        : "",
       b.status,
+      b.cancelled_at
+        ? formatSafeDateTime(b.cancelled_at, "dd/MM/yyyy HH:mm:ss")
+        : "",
+      b.cancelled_by_role
+        ? formatCancellationActor(b.cancelled_by_role, b.cancelled_by_name)
+        : "",
+      b.cancellation_origin
+        ? formatCancellationOrigin(b.cancellation_origin)
+        : "",
+      b.cancellation_reason || "",
       b.gross_brl.toFixed(2).replace(".", ","),
+      b.gateway_fee_brl.toFixed(2).replace(".", ","),
+      b.net_after_gateway_brl.toFixed(2).replace(".", ","),
       b.platform_fee_brl.toFixed(2).replace(".", ","),
       b.cohost_payout_brl.toFixed(2).replace(".", ","),
       b.partner_net_brl.toFixed(2).replace(".", ","),
@@ -904,14 +1176,16 @@ export function AdminPartnersTab() {
       </div>
     );
 
-  // ========================================================
-  // RENDERIZAÇÃO: DOSSIÊ DO PARCEIRO (TELA CHEIA)
-  // ========================================================
   if (selectedProfile) {
+    const inProgressCount = selectedProfile.detailedBookings.filter(
+      (b) => b.status === "in_progress",
+    ).length;
+
     const filteredBookings = selectedProfile.detailedBookings.filter((b) => {
       if (roomFilter !== "all" && b.room_id !== roomFilter) return false;
       if (originFilter === "contract" && !b.is_contract) return false;
       if (originFilter === "marketplace" && b.is_contract) return false;
+      if (statusFilter !== "all" && b.status !== statusFilter) return false;
 
       const bDate = new Date(b.start_time);
       if (bookingFilter === "30")
@@ -930,15 +1204,26 @@ export function AdminPartnersTab() {
       return true;
     });
 
-    const filteredGMV = filteredBookings.reduce(
+    const financialBookingsInFilter =
+      statusFilter === "all"
+        ? filteredBookings.filter((b) =>
+            ACTIVE_FINANCIAL_STATUSES.includes(b.status),
+          )
+        : filteredBookings;
+
+    const filteredGMV = financialBookingsInFilter.reduce(
       (acc, curr) => acc + curr.gross_brl,
       0,
     );
-    const filteredFusionFee = filteredBookings.reduce(
+    const filteredGatewayFee = financialBookingsInFilter.reduce(
+      (acc, curr) => acc + curr.gateway_fee_brl,
+      0,
+    );
+    const filteredFusionFee = financialBookingsInFilter.reduce(
       (acc, curr) => acc + curr.platform_fee_brl,
       0,
     );
-    const filteredPartnerNet = filteredBookings.reduce(
+    const filteredPartnerNet = financialBookingsInFilter.reduce(
       (acc, curr) => acc + curr.partner_net_brl,
       0,
     );
@@ -958,7 +1243,7 @@ export function AdminPartnersTab() {
               <ChevronLeft className="w-6 h-6" />
             </button>
             <div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-2xl font-black text-slate-900 leading-none">
                   Dossiê do Parceiro
                 </h2>
@@ -971,6 +1256,12 @@ export function AdminPartnersTab() {
                 ) : (
                   <Badge className="bg-red-100 text-red-800 border-0 font-bold uppercase tracking-wider text-[10px]">
                     <Ban className="w-3 h-3 mr-1" /> Operação Suspensa
+                  </Badge>
+                )}
+                {inProgressCount > 0 && (
+                  <Badge className="bg-blue-600 text-white border-0 font-bold text-[10px] inline-flex items-center gap-1.5">
+                    <Activity className="w-3 h-3 animate-pulse" />
+                    {inProgressCount} sala(s) em andamento agora
                   </Badge>
                 )}
               </div>
@@ -1015,7 +1306,6 @@ export function AdminPartnersTab() {
         </div>
 
         <div className="p-8 max-w-6xl mx-auto w-full space-y-6">
-          {/* CARTÃO DE IDENTIFICAÇÃO DO ANFITRIÃO */}
           <div className="bg-white border border-slate-200 rounded-3xl p-8 shadow-sm flex flex-col md:flex-row items-center md:items-start gap-8 relative overflow-hidden">
             <div className="absolute top-0 right-0 w-64 h-64 bg-[#BF4B24]/5 rounded-full blur-3xl -mr-10 -mt-10 pointer-events-none"></div>
 
@@ -1072,8 +1362,7 @@ export function AdminPartnersTab() {
             </div>
           </div>
 
-          {/* KPIS GLOBAIS DA OPERAÇÃO */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 tabular-nums">
             <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-sm flex flex-col justify-center">
               <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 flex items-center gap-2">
                 <Activity className="w-4 h-4" /> Volume Transacionado (GMV)
@@ -1082,14 +1371,11 @@ export function AdminPartnersTab() {
                 <span className="text-base text-slate-400 font-bold mr-1">
                   R$
                 </span>
-                {selectedProfile.gmv.toLocaleString("pt-BR", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
+                {formatBRL(selectedProfile.gmv)}
               </h3>
-              <p className="text-sm font-medium text-slate-500 mt-2">
-                Valor bruto real girado nas salas (
-                {selectedProfile.bookingsCount} locações).
+              <p className="text-xs font-medium text-slate-500 mt-2">
+                {selectedProfile.bookingsCount} locações válidas • Gateway (4%):
+                -R$ {formatBRL(selectedProfile.gatewayFeeTotal)}
               </p>
             </div>
 
@@ -1097,19 +1383,16 @@ export function AdminPartnersTab() {
               <div className="absolute top-0 right-0 w-32 h-32 bg-[#BF4B24]/20 rounded-full blur-2xl transition-transform group-hover:scale-150"></div>
               <div className="relative z-10">
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 flex items-center gap-2">
-                  <Wallet className="w-4 h-4" /> Receita Fusion (Take Rate)
+                  <Wallet className="w-4 h-4" /> Receita Fusion (Pós-4% Gateway)
                 </p>
                 <h3 className="text-4xl font-black mb-1">
                   <span className="text-xl text-emerald-400 font-bold mr-1">
                     R$
                   </span>
-                  {selectedProfile.platformFee.toLocaleString("pt-BR", {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
+                  {formatBRL(selectedProfile.platformFee)}
                 </h3>
-                <p className="text-sm font-medium text-slate-400">
-                  Lucro da plataforma (20% avulso + % contratos)
+                <p className="text-xs font-medium text-slate-400">
+                  20% avulso + % contratos após taxa de gateway
                 </p>
               </div>
             </div>
@@ -1122,25 +1405,22 @@ export function AdminPartnersTab() {
                 <span className="text-base text-emerald-400 font-bold mr-1">
                   R$
                 </span>
-                {selectedProfile.partnerNet.toLocaleString("pt-BR", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
+                {formatBRL(selectedProfile.partnerNet)}
               </h3>
-              <p className="text-sm font-medium text-slate-500 mt-2">
-                Valor líquido devido ao Anfitrião (80% avulso + % contratos).
+              <p className="text-xs font-medium text-slate-500 mt-2">
+                80% avulso + % contratos líquido pós-gateway
               </p>
             </div>
           </div>
 
-          {/* ÁREA DE ABAS: REPASSES VS INVENTÁRIO VS CONTRATOS */}
           <div className="bg-white border border-slate-200 rounded-3xl shadow-sm overflow-hidden">
             <div className="flex border-b border-slate-100">
               <button
                 onClick={() => setDossierTab("bookings")}
                 className={`flex-1 py-4 text-sm font-bold transition-all border-b-2 ${dossierTab === "bookings" ? "border-[#BF4B24] text-[#BF4B24] bg-orange-50/30" : "border-transparent text-slate-500 hover:bg-slate-50"}`}
               >
-                Histórico de Repasses ({selectedProfile.bookingsCount})
+                Histórico de Repasses ({selectedProfile.detailedBookings.length}
+                )
               </button>
               <button
                 onClick={() => setDossierTab("rooms")}
@@ -1162,43 +1442,35 @@ export function AdminPartnersTab() {
                   <div>
                     <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
                       <TrendingUp className="w-5 h-5 text-[#BF4B24]" /> Extrato
-                      de Operação & Split
+                      de Operação & Split (Pós-4% Gateway)
                     </h3>
-                    <div className="flex flex-wrap items-center gap-3 text-xs font-bold mt-1">
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs font-bold mt-1 tabular-nums">
                       <span className="text-slate-500">
                         GMV Filtro:{" "}
                         <strong className="text-slate-900">
-                          R${" "}
-                          {filteredGMV.toLocaleString("pt-BR", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
+                          R$ {formatBRL(filteredGMV)}
                         </strong>
                       </span>
                       <span className="text-slate-300">•</span>
+                      <span className="text-red-600">
+                        Gateway (4%): -R$ {formatBRL(filteredGatewayFee)}
+                      </span>
+                      <span className="text-slate-300">•</span>
                       <span className="text-[#BF4B24]">
-                        Receita Fusion: R${" "}
-                        {filteredFusionFee.toLocaleString("pt-BR", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
+                        Receita Fusion: R$ {formatBRL(filteredFusionFee)}
                       </span>
                       <span className="text-slate-300">•</span>
                       <span className="text-emerald-600">
-                        Líquido Parceiro: R${" "}
-                        {filteredPartnerNet.toLocaleString("pt-BR", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
+                        Líquido Parceiro: R$ {formatBRL(filteredPartnerNet)}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <select
                       value={roomFilter}
                       onChange={(e) => setRoomFilter(e.target.value)}
-                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-bold text-slate-700 outline-none max-w-[180px] truncate"
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 outline-none max-w-[170px] truncate"
                     >
                       <option value="all">Todas as Salas</option>
                       {selectedProfile.myRooms.map((r) => (
@@ -1211,17 +1483,36 @@ export function AdminPartnersTab() {
                     <select
                       value={originFilter}
                       onChange={(e) => setOriginFilter(e.target.value as any)}
-                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-bold text-slate-700 outline-none"
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 outline-none"
                     >
                       <option value="all">Todas as Origens</option>
-                      <option value="marketplace">Avulsas (20% Fusion)</option>
+                      <option value="marketplace">Avulsas & Pacotes</option>
                       <option value="contract">Contratos Fixos</option>
+                    </select>
+
+                    <select
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 outline-none"
+                    >
+                      <option value="all">Todos os status</option>
+                      <option value="confirmed">Confirmadas</option>
+                      <option value="in_progress">Em andamento</option>
+                      <option value="completed">Concluídas</option>
+                      <option value="pending_payment">
+                        Pagamento pendente
+                      </option>
+                      <option value="payment_expired">
+                        Pagamento não efetuado
+                      </option>
+                      <option value="payment_failed">Pagamento recusado</option>
+                      <option value="cancelled">Canceladas</option>
                     </select>
 
                     <select
                       value={bookingFilter}
                       onChange={(e) => setBookingFilter(e.target.value as any)}
-                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-bold text-slate-700 outline-none"
+                      className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 outline-none"
                     >
                       <option value="all">Todo o Período</option>
                       <option value="30">Últimos 30 Dias</option>
@@ -1235,14 +1526,14 @@ export function AdminPartnersTab() {
                           type="date"
                           value={customStartDate}
                           onChange={(e) => setCustomStartDate(e.target.value)}
-                          className="h-10 w-32 rounded-xl border-slate-200 bg-slate-50 text-sm"
+                          className="h-10 w-32 rounded-xl border-slate-200 bg-slate-50 text-xs"
                         />
                         <span className="text-slate-400 font-medium">até</span>
                         <Input
                           type="date"
                           value={customEndDate}
                           onChange={(e) => setCustomEndDate(e.target.value)}
-                          className="h-10 w-32 rounded-xl border-slate-200 bg-slate-50 text-sm"
+                          className="h-10 w-32 rounded-xl border-slate-200 bg-slate-50 text-xs"
                         />
                       </div>
                     )}
@@ -1250,9 +1541,9 @@ export function AdminPartnersTab() {
                     <Button
                       onClick={() => exportBookings(filteredBookings)}
                       variant="outline"
-                      className="h-10 border-slate-200 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 font-bold"
+                      className="h-10 border-slate-200 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 font-bold text-xs"
                     >
-                      <FileSpreadsheet className="w-4 h-4 mr-2" /> Baixar
+                      <FileSpreadsheet className="w-4 h-4 mr-1.5" /> Baixar
                       Relatório
                     </Button>
                   </div>
@@ -1262,104 +1553,182 @@ export function AdminPartnersTab() {
                   <div className="text-center py-10 bg-slate-50 rounded-2xl border border-slate-100 border-dashed">
                     <CalendarIcon className="w-10 h-10 text-slate-300 mx-auto mb-3" />
                     <p className="text-slate-500 font-medium">
-                      Nenhuma reserva confirmada para os filtros selecionados.
+                      Nenhum registro encontrado para os filtros selecionados.
                     </p>
                   </div>
                 ) : (
-                  <div className="space-y-4 max-h-[500px] overflow-y-auto pr-2">
-                    {filteredBookings.map((b) => (
-                      <div
-                        key={b.id}
-                        className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-2xl border transition-colors gap-4 ${
-                          b.is_contract
-                            ? "border-purple-200 bg-purple-50/20"
-                            : "border-slate-100 hover:border-slate-200 hover:bg-slate-50"
-                        }`}
-                      >
-                        <div className="flex items-center gap-4">
-                          <div
-                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                              b.is_contract
-                                ? "bg-purple-100 text-purple-700"
-                                : "bg-slate-200 text-slate-500"
-                            }`}
-                          >
-                            {b.is_contract ? (
-                              <FileText className="w-5 h-5" />
-                            ) : (
-                              <Users className="w-5 h-5" />
-                            )}
-                          </div>
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <p className="font-bold text-slate-900 line-clamp-1">
-                                {b.room_name}
-                              </p>
-                              <Badge
-                                className={`border-0 text-[9px] font-black ${
-                                  b.is_contract
-                                    ? "bg-purple-100 text-purple-800"
-                                    : "bg-slate-100 text-slate-600"
+                  <div className="space-y-3 max-h-[560px] overflow-y-auto pr-2 tabular-nums">
+                    {filteredBookings.map((b) => {
+                      const isInactive = INACTIVE_STATUSES.includes(b.status);
+
+                      return (
+                        <div
+                          key={b.id}
+                          className={`p-4 rounded-2xl border transition-colors ${
+                            b.status === "in_progress"
+                              ? "border-blue-300 bg-blue-50/30"
+                              : b.is_contract
+                                ? "border-purple-200 bg-purple-50/20"
+                                : "border-slate-100 hover:border-slate-200 hover:bg-slate-50"
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                            <div className="flex items-start gap-4">
+                              <div
+                                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                                  b.status === "in_progress"
+                                    ? "bg-blue-100 text-blue-700"
+                                    : b.is_contract
+                                      ? "bg-purple-100 text-purple-700"
+                                      : "bg-slate-200 text-slate-500"
                                 }`}
                               >
-                                {b.pricing_label}
-                              </Badge>
-                            </div>
-                            <p className="text-xs font-bold text-[#BF4B24] mt-0.5">
-                              Especialista: {b.specialist_name}
-                            </p>
-                            {b.cohost_name && !b.is_contract && (
-                              <p className="text-[10px] font-bold text-purple-700 flex items-center gap-1 mt-0.5">
-                                <Sparkles className="w-3 h-3" /> Co-Anfitrião:{" "}
-                                {b.cohost_name} (R${" "}
-                                {b.cohost_payout_brl.toLocaleString("pt-BR", {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
-                                )
-                              </p>
-                            )}
-                            <p className="text-[10px] font-bold text-slate-400 mt-0.5">
-                              {format(parseISO(b.start_time), "dd/MM/yyyy")} •{" "}
-                              {format(parseISO(b.start_time), "HH:mm")} às{" "}
-                              {format(parseISO(b.end_time), "HH:mm")}
-                            </p>
-                          </div>
-                        </div>
+                                {b.is_contract ? (
+                                  <FileText className="w-5 h-5" />
+                                ) : (
+                                  <Users className="w-5 h-5" />
+                                )}
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="font-bold text-slate-900 line-clamp-1">
+                                    {b.room_name}
+                                  </p>
+                                  <Badge
+                                    className={`border-0 text-[9px] font-black ${
+                                      b.is_contract
+                                        ? "bg-purple-100 text-purple-800"
+                                        : "bg-slate-100 text-slate-600"
+                                    }`}
+                                  >
+                                    {b.pricing_label}
+                                  </Badge>
+                                  {getBookingStatusBadge(b.status)}
+                                </div>
 
-                        <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-center border-t sm:border-0 border-slate-100 pt-3 sm:pt-0">
-                          <div className="text-left sm:text-right">
-                            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">
-                              Repasse Líquido Clínica
-                            </p>
-                            <p className="font-black text-emerald-600 text-base">
-                              R${" "}
-                              {b.partner_net_brl.toLocaleString("pt-BR", {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </p>
+                                <p className="text-xs font-bold text-[#BF4B24] mt-1">
+                                  Especialista: {b.specialist_name}
+                                </p>
+
+                                {b.cohost_name && !b.is_contract && (
+                                  <p className="text-[10px] font-bold text-purple-700 flex items-center gap-1 mt-0.5">
+                                    <Sparkles className="w-3 h-3" />{" "}
+                                    Co-Anfitrião: {b.cohost_name} (R${" "}
+                                    {formatBRL(b.cohost_payout_brl)})
+                                  </p>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-slate-500 mt-1">
+                                  <span>
+                                    {formatSafeDateTime(
+                                      b.start_time,
+                                      "dd/MM/yyyy",
+                                    )}{" "}
+                                    •{" "}
+                                    {formatSafeDateTime(b.start_time, "HH:mm")}{" "}
+                                    às {formatSafeDateTime(b.end_time, "HH:mm")}
+                                  </span>
+                                  <span className="text-slate-400 font-normal inline-flex items-center gap-1">
+                                    <Clock className="w-3 h-3" />
+                                    Reservada em{" "}
+                                    {formatSafeDateTime(
+                                      b.created_at,
+                                      "dd/MM/yyyy 'às' HH:mm",
+                                    )}
+                                  </span>
+                                  {b.checkin_time && (
+                                    <span className="text-blue-700 font-bold inline-flex items-center gap-1">
+                                      <LogIn className="w-3 h-3" />
+                                      Check-in:{" "}
+                                      {formatSafeDateTime(
+                                        b.checkin_time,
+                                        "HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                  {b.checkout_time && (
+                                    <span className="text-emerald-700 font-bold inline-flex items-center gap-1">
+                                      <LogOut className="w-3 h-3" />
+                                      Check-out:{" "}
+                                      {formatSafeDateTime(
+                                        b.checkout_time,
+                                        "HH:mm",
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-center border-t sm:border-0 border-slate-100 pt-3 sm:pt-0 shrink-0">
+                              <div className="text-left sm:text-right">
+                                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">
+                                  Repasse Líquido Clínica
+                                </p>
+                                <p
+                                  className={`font-black text-base ${
+                                    isInactive
+                                      ? "text-slate-400 line-through"
+                                      : "text-emerald-600"
+                                  }`}
+                                >
+                                  R$ {formatBRL(b.partner_net_brl)}
+                                </p>
+                              </div>
+                              <div className="text-right flex flex-wrap items-center justify-end gap-1.5 mt-0.5 text-[10px] font-bold">
+                                <span className="text-slate-400">
+                                  Bruto: R$ {formatBRL(b.gross_brl)}
+                                </span>
+                                <span className="text-slate-300">•</span>
+                                <span className="text-red-500">
+                                  Gw 4%: -R$ {formatBRL(b.gateway_fee_brl)}
+                                </span>
+                                <span className="text-slate-300">•</span>
+                                <span className="text-[#BF4B24]">
+                                  Fusion: R$ {formatBRL(b.platform_fee_brl)}
+                                </span>
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-right flex items-center gap-2 mt-0.5">
-                            <span className="text-[10px] font-bold text-slate-400">
-                              Bruto: R${" "}
-                              {b.gross_brl.toLocaleString("pt-BR", {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </span>
-                            <span className="text-slate-300">•</span>
-                            <span className="text-[10px] font-bold text-[#BF4B24]">
-                              Fusion: R${" "}
-                              {b.platform_fee_brl.toLocaleString("pt-BR", {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </span>
-                          </div>
+
+                          {(isInactive || b.cancelled_at) && (
+                            <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-red-900 bg-red-50/70 border border-red-200/70 rounded-xl px-3 py-2">
+                              <span className="font-bold inline-flex items-center gap-1 text-red-700">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                {b.status === "cancelled"
+                                  ? "Cancelamento"
+                                  : "Não efetivado"}
+                                :
+                              </span>
+                              <span>
+                                <strong>
+                                  {formatCancellationActor(
+                                    b.cancelled_by_role,
+                                    b.cancelled_by_name,
+                                  )}
+                                </strong>
+                                {b.cancelled_at
+                                  ? ` em ${formatSafeDateTime(b.cancelled_at, "dd/MM/yyyy 'às' HH:mm:ss")}`
+                                  : ""}
+                              </span>
+                              {b.cancellation_origin && (
+                                <span className="text-red-800/80">
+                                  •{" "}
+                                  {formatCancellationOrigin(
+                                    b.cancellation_origin,
+                                  )}
+                                </span>
+                              )}
+                              {b.cancellation_reason && (
+                                <span className="w-full text-red-900/90 mt-0.5">
+                                  Motivo: {b.cancellation_reason}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1409,7 +1778,7 @@ export function AdminPartnersTab() {
                             </Badge>
                           </div>
                           <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mt-1">
-                            Tier: {r.tier || "Start"}
+                            Tier: {formatTierLabel(normalizeTier(r.tier))}
                           </p>
                         </div>
                       </div>
@@ -1435,12 +1804,12 @@ export function AdminPartnersTab() {
                     </p>
                   </div>
                 ) : (
-                  <div className="space-y-3 max-h-[500px] overflow-y-auto pr-2">
+                  <div className="space-y-3 max-h-[500px] overflow-y-auto pr-2 tabular-nums">
                     {selectedProfile.myContracts.map((c: any) => {
                       const roomObj = selectedProfile.myRooms.find(
                         (r) => r.id === c.room_id,
                       );
-                      const fusionPct = Number(c.platform_fee_pct ?? 15);
+                      const fusionPct = Number(c.platform_fee_pct ?? 20);
                       const hostPct =
                         c.host_split_pct !== undefined &&
                         c.host_split_pct !== null
@@ -1480,16 +1849,11 @@ export function AdminPartnersTab() {
                           <div className="flex items-center gap-4">
                             <div className="text-right">
                               <p className="font-black text-slate-900">
-                                R${" "}
-                                {Number(c.contract_value || 0).toLocaleString(
-                                  "pt-BR",
-                                  {
-                                    minimumFractionDigits: 2,
-                                  },
-                                )}
+                                R$ {formatBRL(Number(c.contract_value || 0))}
                               </p>
                               <p className="text-[10px] font-bold text-slate-500">
-                                Split: {fusionPct}% Fusion / {hostPct}% Parceiro
+                                Split pós-4% gw: {fusionPct}% Fusion / {hostPct}
+                                % Parceiro
                               </p>
                             </div>
                             {c.pdf_url && (
@@ -1518,9 +1882,6 @@ export function AdminPartnersTab() {
     );
   }
 
-  // ========================================================
-  // RENDERIZAÇÃO: LISTAGEM PADRÃO DA ABA DE PARCEIROS
-  // ========================================================
   return (
     <div className="p-4 lg:p-8 animate-in fade-in duration-500 w-full pb-32 font-sans">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
@@ -1530,13 +1891,14 @@ export function AdminPartnersTab() {
             Parceiros (Anfitriões)
           </h1>
           <p className="text-sm text-slate-500 font-medium mt-1">
-            Gestão dos donos de clínicas, acompanhamento de faturamento real
-            (Take Rate Avulso 20% + Contratos) e controle de espaços listados.
+            Gestão dos donos de clínicas, faturamento real com taxa de gateway
+            (4%) deduzida antes do split (80% Parceiro / 20% Fusion) e controle
+            de espaços.
           </p>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8 tabular-nums">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center gap-4">
           <div className="w-12 h-12 rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 shrink-0">
             <Building2 className="w-6 h-6" />
@@ -1562,11 +1924,7 @@ export function AdminPartnersTab() {
               GMV Total Gerado
             </p>
             <h3 className="text-2xl font-black text-slate-900">
-              R${" "}
-              {totalGMV.toLocaleString("pt-BR", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
+              R$ {formatBRL(totalGMV)}
             </h3>
           </div>
         </div>
@@ -1576,14 +1934,10 @@ export function AdminPartnersTab() {
           </div>
           <div>
             <p className="text-xs font-bold text-slate-400 uppercase">
-              Receita Fusion (20% + Contratos)
+              Receita Fusion (Pós-4% Gateway)
             </p>
             <h3 className="text-2xl font-black text-slate-900">
-              R${" "}
-              {totalPlatformFee.toLocaleString("pt-BR", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
+              R$ {formatBRL(totalPlatformFee)}
             </h3>
           </div>
         </div>
@@ -1603,7 +1957,7 @@ export function AdminPartnersTab() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm whitespace-nowrap">
+          <table className="w-full text-left text-sm whitespace-nowrap tabular-nums">
             <thead className="bg-white text-slate-400 font-bold text-[10px] uppercase tracking-wider border-b border-slate-100">
               <tr>
                 <th className="px-6 py-4">Anfitrião / Clínica</th>
@@ -1611,7 +1965,7 @@ export function AdminPartnersTab() {
                 <th className="px-6 py-4 text-center">Nível de Parceria</th>
                 <th className="px-6 py-4 text-right">GMV (Gerado)</th>
                 <th className="px-6 py-4 text-right">
-                  Receita Fusion (20% + Contratos)
+                  Receita Fusion (Pós-4%)
                 </th>
                 <th className="px-6 py-4 text-right">Repasse Líquido</th>
                 <th className="px-6 py-4 text-center">Ações</th>
@@ -1672,32 +2026,20 @@ export function AdminPartnersTab() {
                     </td>
                     <td className="px-6 py-4 text-right">
                       <p className="font-black text-slate-900">
-                        R${" "}
-                        {partner.gmv.toLocaleString("pt-BR", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
+                        R$ {formatBRL(partner.gmv)}
                       </p>
                       <p className="text-[10px] font-bold text-slate-400 mt-0.5">
-                        {partner.bookingsCount} locações totais
+                        {partner.bookingsCount} locações válidas
                       </p>
                     </td>
                     <td className="px-6 py-4 text-right">
                       <Badge className="bg-orange-50 text-[#BF4B24] border-orange-200 font-black">
-                        + R${" "}
-                        {partner.platformFee.toLocaleString("pt-BR", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
+                        + R$ {formatBRL(partner.platformFee)}
                       </Badge>
                     </td>
                     <td className="px-6 py-4 text-right">
                       <p className="font-black text-emerald-600">
-                        R${" "}
-                        {partner.partnerNet.toLocaleString("pt-BR", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}
+                        R$ {formatBRL(partner.partnerNet)}
                       </p>
                     </td>
                     <td className="px-6 py-4 text-center">
