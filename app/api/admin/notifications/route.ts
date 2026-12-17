@@ -8,6 +8,38 @@ const supabaseAdmin = createAdminClient(
   { auth: { persistSession: false } },
 );
 
+function formatBrazilDateAndTime(iso?: string | null): {
+  date: string;
+  time: string;
+} {
+  const dt = iso ? new Date(iso) : new Date();
+  const safeDt = isNaN(dt.getTime()) ? new Date() : dt;
+
+  const date = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(safeDt);
+
+  const time = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  })
+    .format(safeDt)
+    .replace(/^24:/, "00:");
+
+  return { date, time };
+}
+
+function formatRoomLabel(roomName: string): string {
+  const trimmed = String(roomName || "Consultório Fusion").trim();
+  if (/^sala\b/i.test(trimmed)) return trimmed;
+  return `sala ${trimmed}`;
+}
+
 async function verifyAdminUser() {
   const supabase = await createClient();
   const {
@@ -69,7 +101,7 @@ export async function GET() {
         supabaseAdmin
           .from("bookings")
           .select(
-            "id, user_id, room_id, start_time, end_time, status, total_cost, agreed_value_brl, booking_origin, created_at",
+            "id, user_id, room_id, start_time, end_time, status, total_cost, agreed_value_brl, booking_origin, created_at, cancelled_at, cancelled_by_role, cancellation_origin, cancellation_reason",
           )
           .in("status", ["confirmed", "in_progress", "completed", "cancelled"])
           .order("created_at", { ascending: false })
@@ -203,17 +235,21 @@ export async function GET() {
       const room = roomsMap.get(b.room_id);
       const userName = spec?.full_name || "Profissional";
       const roomName = room?.name || "Consultório Fusion";
+      const roomLabel = formatRoomLabel(roomName);
 
-      const startObj = b.start_time ? new Date(b.start_time) : new Date();
-      const dd = String(startObj.getDate()).padStart(2, "0");
-      const mm = String(startObj.getMonth() + 1).padStart(2, "0");
-      const yyyy = startObj.getFullYear();
-      const hh = String(startObj.getHours()).padStart(2, "0");
-      const min = String(startObj.getMinutes()).padStart(2, "0");
-      const formattedDate = `${dd}/${mm}/${yyyy}`;
-      const formattedHour = `${hh}:${min}`;
+      const startBr = formatBrazilDateAndTime(b.start_time);
+      const endBr = b.end_time ? formatBrazilDateAndTime(b.end_time) : null;
+      const formattedDate = startBr.date;
+      const formattedHour = startBr.time;
+      const formattedEndHour = endBr ? endBr.time : null;
+      const timeRangeLabel = formattedEndHour
+        ? `de ${formattedHour} às ${formattedEndHour}`
+        : `às ${formattedHour}`;
 
       const isRead = readIdsSet.has(synthId);
+      const eventTimestamp = isCancelled
+        ? b.cancelled_at || b.created_at || b.start_time || new Date().toISOString()
+        : b.created_at || b.start_time || new Date().toISOString();
 
       unifiedMap.set(synthId, {
         id: synthId,
@@ -223,8 +259,8 @@ export async function GET() {
           ? "Reserva Cancelada"
           : "📅 Nova Reserva Confirmada",
         message: isCancelled
-          ? `${userName} cancelou a reserva da sala ${roomName} de ${formattedDate} às ${formattedHour}.`
-          : `${userName} agendou a sala ${roomName} para ${formattedDate} às ${formattedHour}.`,
+          ? `${userName} cancelou a reserva da ${roomLabel} de ${formattedDate} (${timeRangeLabel}).`
+          : `${userName} agendou a ${roomLabel} para ${formattedDate} ${timeRangeLabel}.`,
         metadata: {
           booking_id: b.id,
           user_id: b.user_id,
@@ -237,13 +273,20 @@ export async function GET() {
           room_name: roomName,
           date: formattedDate,
           first_hour: formattedHour,
+          end_hour: formattedEndHour,
+          start_time: b.start_time,
+          end_time: b.end_time,
           status: b.status,
           amount_brl: Number(b.agreed_value_brl || b.total_cost || 0),
+          cancelled_at: b.cancelled_at || null,
+          cancelled_by_role: b.cancelled_by_role || null,
+          cancellation_origin: b.cancellation_origin || null,
+          cancellation_reason: b.cancellation_reason || null,
           target_tab: "agendamentos",
         },
         is_read: isRead,
         read_at: isRead ? new Date().toISOString() : null,
-        created_at: b.created_at || b.start_time || new Date().toISOString(),
+        created_at: eventTimestamp,
       });
     });
 
