@@ -63,6 +63,71 @@ function getAsaasConfig() {
   return { apiKey, apiUrl };
 }
 
+function formatBrazilDateAndTime(iso: string): { date: string; time: string } {
+  const dt = new Date(iso);
+  const date = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(dt);
+  const time = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  })
+    .format(dt)
+    .replace(/^24:/, "00:");
+  return { date, time };
+}
+
+function buildAsaasBookingDescription(
+  roomName: string,
+  bookings: Array<{ start_time: string; end_time: string }>,
+): string {
+  const prefix = `Reserva no App - ${roomName || "Sala"}`;
+  if (!bookings || bookings.length === 0) return prefix;
+
+  const sorted = [...bookings].sort(
+    (a, b) =>
+      new Date(a.start_time).getTime() - new Date(b.start_time).getTime(),
+  );
+
+  const groups: Array<{
+    date: string;
+    start: string;
+    end: string;
+    endMs: number;
+  }> = [];
+
+  for (const b of sorted) {
+    const s = formatBrazilDateAndTime(b.start_time);
+    const e = formatBrazilDateAndTime(b.end_time);
+    const startMs = new Date(b.start_time).getTime();
+    const endMs = new Date(b.end_time).getTime();
+    const last = groups[groups.length - 1];
+
+    if (
+      last &&
+      last.date === s.date &&
+      startMs - last.endMs >= 0 &&
+      startMs - last.endMs <= 15 * 60 * 1000
+    ) {
+      last.end = e.time;
+      last.endMs = endMs;
+    } else {
+      groups.push({ date: s.date, start: s.time, end: e.time, endMs });
+    }
+  }
+
+  const schedulePart = groups
+    .map((g) => `${g.date} de ${g.start} às ${g.end}`)
+    .join(" | ");
+
+  return `${prefix} - ${schedulePart}`.slice(0, 500);
+}
+
 async function activateSubscriptionAndCreditWallet(params: {
   userId: string;
   tier: string;
@@ -845,7 +910,10 @@ export async function POST(request: Request) {
       billingType: billingType || "PIX",
       value: price,
       dueDate: dueDate,
-      description: `Reserva no App - ${room?.name || "Sala"}`,
+      description: buildAsaasBookingDescription(
+        room?.name || "Sala",
+        targetBookings,
+      ),
       externalReference: primaryBookingId,
     };
 
